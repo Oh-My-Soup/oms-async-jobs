@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -803,4 +803,254 @@ async fn scheduler_poll_due_surfaces_record_delivery_error_storage_failure_after
     assert!(matches!(err, AsyncJobsError::Storage(_)));
     // Second already-claimed prompt was still delivered before surfacing the storage write failure.
     assert_eq!(host.count(), 1);
+}
+
+struct CountingScheduleStore {
+    inner: SqliteScheduleStore,
+    claim_due_calls: AtomicUsize,
+    restore_calls: AtomicUsize,
+}
+
+impl CountingScheduleStore {
+    fn open_in_memory() -> Self {
+        Self {
+            inner: SqliteScheduleStore::open_in_memory().unwrap(),
+            claim_due_calls: AtomicUsize::new(0),
+            restore_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn claim_calls(&self) -> usize {
+        self.claim_due_calls.load(Ordering::Acquire)
+    }
+
+    fn restore_calls(&self) -> usize {
+        self.restore_calls.load(Ordering::Acquire)
+    }
+}
+
+impl ScheduleStore for CountingScheduleStore {
+    fn load_all(&self) -> Result<Vec<ScheduledPromptRecord>, AsyncJobsError> {
+        self.inner.load_all()
+    }
+
+    fn list_for_session(
+        &self,
+        session_id: SessionId,
+        include_inactive: bool,
+    ) -> Result<Vec<ScheduledPromptRecord>, AsyncJobsError> {
+        self.inner.list_for_session(session_id, include_inactive)
+    }
+
+    fn get(&self, id: &ScheduleId) -> Result<Option<ScheduledPromptRecord>, AsyncJobsError> {
+        self.inner.get(id)
+    }
+
+    fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
+        self.inner.insert(record)
+    }
+
+    fn update(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
+        self.inner.update(record)
+    }
+
+    fn claim_due(
+        &self,
+        session_id: SessionId,
+        now_unix_ms: u64,
+    ) -> Result<Vec<ClaimedSchedule>, AsyncJobsError> {
+        self.claim_due_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.claim_due(session_id, now_unix_ms)
+    }
+
+    fn restore_unclaimed(
+        &self,
+        previous: &ScheduledPromptRecord,
+        now_unix_ms: u64,
+    ) -> Result<bool, AsyncJobsError> {
+        self.restore_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.restore_unclaimed(previous, now_unix_ms)
+    }
+
+    fn record_delivery_error(
+        &self,
+        id: &ScheduleId,
+        error_message: &str,
+        now_unix_ms: u64,
+    ) -> Result<(), AsyncJobsError> {
+        self.inner
+            .record_delivery_error(id, error_message, now_unix_ms)
+    }
+
+    fn next_fire_at(&self, session_id: SessionId) -> Result<Option<u64>, AsyncJobsError> {
+        self.inner.next_fire_at(session_id)
+    }
+
+    fn coalesce_missed(
+        &self,
+        session_id: SessionId,
+        now_unix_ms: u64,
+        policy: MissedRunPolicy,
+    ) -> Result<CoalesceReport, AsyncJobsError> {
+        self.inner.coalesce_missed(session_id, now_unix_ms, policy)
+    }
+}
+
+#[tokio::test]
+async fn scheduler_async_loop_honors_busy_retry_backoff_and_avoids_redundant_delivery_polls() {
+    let now_ms = parse_rfc3339_utc_ms("2026-12-01T00:00:00Z").unwrap();
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let counting_store = Arc::new(CountingScheduleStore::open_in_memory());
+    let store: Arc<dyn ScheduleStore> = Arc::clone(&counting_store) as Arc<dyn ScheduleStore>;
+    let scheduler = Arc::new(
+        Scheduler::with_clock(
+            store,
+            SchedulerConfig {
+                busy_retry_ms: 80,
+                ..SchedulerConfig::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let session = SessionId::initial();
+    let host = Arc::new(RecordingHost::default());
+    host.busy.store(true, Ordering::Release);
+
+    let mut observer_mutations = scheduler.subscribe_mutations();
+
+    scheduler
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: Some(ScheduleId::new("busy-backoff-job").unwrap()),
+            origin: ScheduleOrigin::Schedule,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: None,
+            prompt: "Run while busy then recover".to_owned(),
+            trigger: TriggerKind::OneShot {
+                fire_at_unix_ms: now_ms,
+            },
+            expression_label: "now".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+    let _seen_create = *observer_mutations.borrow_and_update();
+
+    let (cancel_src, cancel_token) = JobCancellationSource::new();
+    let sched_clone = Arc::clone(&scheduler);
+    let host_clone = Arc::clone(&host);
+    let loop_handle = tokio::spawn(async move {
+        sched_clone
+            .run_until_cancelled(session, host_clone, cancel_token)
+            .await
+            .unwrap();
+    });
+
+    // While the host remains Busy for 200ms with busy_retry_ms = 80ms, the loop must back off
+    // instead of spinning at 0ms hammering claim_due + restore_unclaimed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let claims_while_busy = counting_store.claim_calls();
+    let restores_while_busy = counting_store.restore_calls();
+    assert!(
+        (2..=5).contains(&claims_while_busy),
+        "expected bounded busy backoff retries (2..=5), got {claims_while_busy}"
+    );
+    assert_eq!(restores_while_busy, claims_while_busy);
+    assert_eq!(host.count(), 0);
+
+    // Clear Busy and verify the schedule delivers once without triggering a redundant extra poll.
+    host.busy.store(false, Ordering::Release);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while host.count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for deferred schedule delivery after host cleared busy"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Observer subscribers still observe the delivery mutation once poll_due completes.
+    tokio::time::timeout(Duration::from_secs(1), observer_mutations.changed())
+        .await
+        .expect("observer did not receive delivery mutation")
+        .unwrap();
+
+    // No redundant poll cycle may occur after delivery while idle.
+    let claims_at_delivery = counting_store.claim_calls();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        counting_store.claim_calls(),
+        claims_at_delivery,
+        "poll_due self-mutation must not trigger a redundant poll cycle after delivery"
+    );
+
+    // Creating a new due schedule while idle still wakes run_until_cancelled promptly.
+    scheduler
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: Some(ScheduleId::new("idle-wakeup-job").unwrap()),
+            origin: ScheduleOrigin::Schedule,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: None,
+            prompt: "Wake idle scheduler".to_owned(),
+            trigger: TriggerKind::OneShot {
+                fire_at_unix_ms: now_ms,
+            },
+            expression_label: "now".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+    let second_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while host.count() < 2 {
+        assert!(
+            tokio::time::Instant::now() < second_deadline,
+            "idle scheduler loop did not wake promptly on new schedule creation"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    cancel_src.cancel(Some("shutdown".to_owned()));
+    tokio::time::timeout(Duration::from_secs(5), loop_handle)
+        .await
+        .expect("scheduler loop did not exit promptly on cancellation")
+        .unwrap();
+}
+
+#[test]
+fn scheduler_persists_redacted_prefixed_env_and_database_url_secrets() {
+    let dir = TempDir::new().unwrap();
+    let json_path = dir.path().join("redacted-schedules.json");
+    let now_ms = parse_rfc3339_utc_ms("2026-12-02T00:00:00Z").unwrap();
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let store: Arc<dyn ScheduleStore> = Arc::new(JsonScheduleStore::open(&json_path).unwrap());
+    let scheduler = Scheduler::with_clock(store, SchedulerConfig::default(), clock).unwrap();
+
+    let created = scheduler
+        .create(CreateScheduleInput {
+            session_id: SessionId::initial(),
+            id: None,
+            origin: ScheduleOrigin::Schedule,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: Some("X-Auth-Token: hdrsecret99".to_owned()),
+            prompt: "DB_PASSWORD=pgsecret99 OPENAI_API_KEY=custom-openai-99 psql postgres://admin:dburlpass99@db.internal:5432/app".to_owned(),
+            trigger: TriggerKind::OneShot {
+                fire_at_unix_ms: now_ms + 60_000,
+            },
+            expression_label: "in 1m".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+
+    let raw_on_disk = std::fs::read_to_string(&json_path).unwrap();
+    for secret in [
+        "hdrsecret99",
+        "pgsecret99",
+        "custom-openai-99",
+        "dburlpass99",
+    ] {
+        assert!(!created.prompt.contains(secret));
+        assert!(!created.label.as_deref().unwrap_or("").contains(secret));
+        assert!(!raw_on_disk.contains(secret));
+    }
+    assert!(raw_on_disk.contains("postgres://admin:[REDACTED]@db.internal:5432/app"));
 }

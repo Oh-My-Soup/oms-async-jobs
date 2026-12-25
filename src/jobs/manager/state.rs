@@ -115,6 +115,9 @@ impl AsyncJobManagerConfig {
     }
 }
 
+pub(super) type SettlementPayload = (JobOutcome, JobSnapshot);
+pub(super) type SettlementReceiver = watch::Receiver<Option<SettlementPayload>>;
+
 pub(super) struct ManagedJobRecord {
     pub(super) id: JobId,
     pub(super) generation: JobGeneration,
@@ -139,7 +142,7 @@ pub(super) struct ManagedJobRecord {
     pub(super) output: BoundedOutputRingBuffer,
     pub(super) widget: Option<JobWidgetView>,
     pub(super) cancel_source: JobCancellationSource,
-    pub(super) settlement_tx: watch::Sender<Option<JobOutcome>>,
+    pub(super) settlement_tx: watch::Sender<Option<SettlementPayload>>,
 }
 
 impl ManagedJobRecord {
@@ -295,8 +298,11 @@ impl ManagedJobRecord {
                 self.cancel_source.cancel(reason.clone());
             }
         }
-        let _previous = self.settlement_tx.send_replace(Some(outcome));
-        self.snapshot(now_unix_ms)
+        let snapshot = self.snapshot(now_unix_ms);
+        let _previous = self
+            .settlement_tx
+            .send_replace(Some((outcome, snapshot.clone())));
+        snapshot
     }
 
     pub(super) fn apply_cancel(
@@ -311,9 +317,11 @@ impl ManagedJobRecord {
         self.cancel_reason.clone_from(&redacted_reason);
         self.output.finish(now_unix_ms, redactor);
         self.cancel_source.cancel(redacted_reason.clone());
-        let _previous = self.settlement_tx.send_replace(Some(JobOutcome::Cancelled {
+        let outcome = JobOutcome::Cancelled {
             reason: redacted_reason,
-        }));
+        };
+        let snapshot = self.snapshot(now_unix_ms);
+        let _previous = self.settlement_tx.send_replace(Some((outcome, snapshot)));
     }
 }
 
@@ -382,7 +390,7 @@ impl ManagerState {
             .jobs
             .values()
             .filter(|record| {
-                if !record.status.is_terminal() {
+                if record.placement != JobPlacement::Background || !record.status.is_terminal() {
                     return false;
                 }
                 if let Some(consumed_at) = record.consumed_at_unix_ms {
@@ -417,7 +425,9 @@ impl ManagerState {
         let candidate_id = self
             .jobs
             .values()
-            .filter(|record| record.status.is_terminal())
+            .filter(|record| {
+                record.placement == JobPlacement::Background && record.status.is_terminal()
+            })
             .min_by_key(|record| {
                 (
                     record.consumed_at_unix_ms.is_none(),

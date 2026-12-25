@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SessionId,
-    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, AuthorizationBinding, CapabilitySpec, ContentBlock, MountMode,
+    SchedulingClass, SessionId, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
@@ -420,7 +420,11 @@ impl Tool for WaitTool {
         invocation: ToolInvocation,
         mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        authorize_session_read(invocation.session_id, &invocation.granted_capabilities)?;
+        authorize_session_read(
+            invocation.session_id,
+            invocation.binding.as_ref(),
+            &invocation.granted_capabilities,
+        )?;
 
         if ctx.earlier_settled.is_settled() == Some(false) {
             ctx.earlier_settled.wait().await?;
@@ -498,9 +502,17 @@ impl Tool for WaitTool {
                 let still_running_ids: Vec<JobId> =
                     running.iter().map(|snap| snap.id.clone()).collect();
                 let mut widget_snaps = Vec::new();
+                let mut evicted = Vec::new();
+                let mut evicted_seen = BTreeSet::new();
                 for job_id in settled_ids.iter().chain(still_running_ids.iter()) {
                     if let Some(snap) = self.manager.job_widget_snapshot(job_id, Some(&filter)) {
                         widget_snaps.push(snap);
+                    } else if let Some(tombstone) =
+                        self.manager.get_evicted_job(job_id, Some(&filter))
+                    {
+                        if evicted_seen.insert(tombstone.id.clone()) {
+                            evicted.push(tombstone);
+                        }
                     }
                 }
                 let details = WaitToolDetails {
@@ -514,13 +526,14 @@ impl Tool for WaitTool {
                     still_running_job_ids: still_running_ids,
                     jobs: widget_snaps,
                     tails: Vec::new(),
-                    evicted: Vec::new(),
+                    evicted,
                 };
                 let text = render_wait_summary(&details);
                 return build_wait_output(&details, text);
             }
 
             if running.is_empty() {
+                self.reset_streak(invocation.session_id);
                 let evicted: Vec<EvictedJobRecord> = self
                     .manager
                     .evicted_jobs(Some(&filter))
@@ -695,9 +708,18 @@ impl Tool for WaitTool {
         let mut still_running_ids = Vec::new();
         let mut widget_snaps = Vec::new();
         let mut tails = Vec::new();
+        let mut evicted = evicted_matches;
+        let mut evicted_seen: BTreeSet<JobId> =
+            evicted.iter().map(|record| record.id.clone()).collect();
 
         for job_id in &watched_ids {
             let Some(snap) = self.manager.job_widget_snapshot(job_id, Some(&filter)) else {
+                if let Some(tombstone) = self.manager.get_evicted_job(job_id, Some(&filter)) {
+                    if evicted_seen.insert(tombstone.id.clone()) {
+                        evicted.push(tombstone);
+                    }
+                }
+                settled_ids.push(job_id.clone());
                 continue;
             };
             if snap.status.is_terminal() {
@@ -734,7 +756,7 @@ impl Tool for WaitTool {
             still_running_job_ids: still_running_ids,
             jobs: widget_snaps,
             tails,
-            evicted: evicted_matches,
+            evicted,
         };
         let text = render_wait_summary(&details);
         build_wait_output(&details, text)
@@ -756,6 +778,9 @@ impl WaitTool {
         let mut settled_ids = Vec::new();
         let mut still_running_ids = Vec::new();
         let mut widget_snaps = Vec::new();
+        let mut evicted = args.evicted;
+        let mut evicted_seen: BTreeSet<JobId> =
+            evicted.iter().map(|record| record.id.clone()).collect();
         for job_id in args.watched_ids {
             if let Some(snap) = self.manager.job_widget_snapshot(job_id, Some(args.filter)) {
                 if snap.status.is_terminal() {
@@ -764,6 +789,13 @@ impl WaitTool {
                     still_running_ids.push(job_id.clone());
                 }
                 widget_snaps.push(snap);
+            } else {
+                if let Some(tombstone) = self.manager.get_evicted_job(job_id, Some(args.filter)) {
+                    if evicted_seen.insert(tombstone.id.clone()) {
+                        evicted.push(tombstone);
+                    }
+                }
+                settled_ids.push(job_id.clone());
             }
         }
         let _consumed = self.manager.mark_consumed(&settled_ids, Some(args.filter));
@@ -779,7 +811,7 @@ impl WaitTool {
             still_running_job_ids: still_running_ids,
             jobs: widget_snaps,
             tails: Vec::new(),
-            evicted: args.evicted,
+            evicted,
         };
         let text = render_wait_summary(&details);
         build_wait_output(&details, text)
@@ -827,10 +859,17 @@ fn is_wait_satisfied(
 
 fn authorize_session_read(
     session_id: SessionId,
+    binding: Option<&AuthorizationBinding>,
     granted: &[CapabilitySpec],
 ) -> Result<(), SdkError> {
-    if granted.is_empty() {
-        return Ok(());
+    if let Some(auth_binding) = binding {
+        if auth_binding.session_id != session_id {
+            return Err(SdkError::CapabilityDenied(format!(
+                "wait tool authorization binding session {} does not match invocation session {}",
+                auth_binding.session_id.as_u64(),
+                session_id.as_u64()
+            )));
+        }
     }
     let has_read = granted.iter().any(|cap| {
         matches!(

@@ -205,3 +205,37 @@ fn cron_parser_rejects_invalid_syntax_steps_ranges_and_impossible_dates_fail_clo
     let oversized = format!("{} * * * *", "1,".repeat(MAX_CRON_EXPRESSION_LEN));
     assert!(CronExpression::parse(&oversized).is_err());
 }
+
+#[test]
+fn cron_expression_serde_roundtrips_as_string_and_rejects_invalid_or_map_payloads() {
+    let cases = [
+        ("*/15 9-17 * * MON-FRI", "*/15 9-17 * * MON-FRI"),
+        ("0 0 29 2 *", "0 0 29 2 *"),
+        ("0 9 15 * 1", "0 9 15 * 1"),
+        ("@daily", "0 0 * * *"),
+        ("@hourly", "0 * * * *"),
+    ];
+
+    let reference_ms = ts("2026-05-10T12:00:00Z");
+    for (input, expected_serialized) in cases {
+        let parsed = CronExpression::parse(input).unwrap();
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            value,
+            serde_json::Value::String(expected_serialized.to_owned()),
+            "CronExpression must serialize as its normalized string, never as an internal struct map"
+        );
+
+        let json_text = serde_json::to_string(&parsed).unwrap();
+        let decoded: CronExpression = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(decoded, parsed);
+        assert_eq!(
+            decoded.next_fire_after_unix_ms(reference_ms).unwrap(),
+            parsed.next_fire_after_unix_ms(reference_ms).unwrap()
+        );
+    }
+
+    assert!(serde_json::from_str::<CronExpression>("\"60 * * * *\"").is_err());
+    assert!(serde_json::from_str::<CronExpression>("{\"raw\":\"* * * * *\"}").is_err());
+    assert!(serde_json::from_str::<CronExpression>("42").is_err());
+}

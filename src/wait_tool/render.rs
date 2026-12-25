@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use crate::{
-    jobs::command::format_duration_compact,
+    jobs::{EvictionReason, command::format_duration_compact},
     wait_tool::{MAX_WAIT_JOB_IDS, MAX_WAIT_TIMEOUT_MS, WaitOutcome, WaitToolDetails},
 };
 
@@ -78,6 +78,16 @@ pub(super) fn render_wait_summary(details: &WaitToolDetails) -> String {
                     }
                 ));
             }
+            for record in &details.evicted {
+                lines.push(format!(
+                    "- {} [{}|{}] {} (evicted: {})",
+                    record.id,
+                    record.kind,
+                    record.status,
+                    record.label,
+                    eviction_reason_label(record.reason),
+                ));
+            }
             lines.join("\n")
         }
         WaitOutcome::IdleTimeout => {
@@ -97,6 +107,16 @@ pub(super) fn render_wait_summary(details: &WaitToolDetails) -> String {
                     format_duration_compact(snap.elapsed_ms),
                 ));
             }
+            for record in &details.evicted {
+                lines.push(format!(
+                    "- {} [{}|{}] {} (evicted: {})",
+                    record.id,
+                    record.kind,
+                    record.status,
+                    record.label,
+                    eviction_reason_label(record.reason),
+                ));
+            }
             for tail in &details.tails {
                 if !tail.lines.is_empty() {
                     lines.push(format!("New output for `{}`:", tail.job_id));
@@ -107,5 +127,13 @@ pub(super) fn render_wait_summary(details: &WaitToolDetails) -> String {
             }
             lines.join("\n")
         }
+    }
+}
+
+const fn eviction_reason_label(reason: EvictionReason) -> &'static str {
+    match reason {
+        EvictionReason::Expired => "expired",
+        EvictionReason::Capacity => "capacity",
+        EvictionReason::Cleared => "cleared",
     }
 }

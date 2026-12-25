@@ -127,6 +127,8 @@ pub struct Scheduler {
     next_id_seq: AtomicU64,
     mutation_tx: watch::Sender<u64>,
     mutation_seq: AtomicU64,
+    control_tx: watch::Sender<u64>,
+    control_seq: AtomicU64,
 }
 
 impl fmt::Debug for Scheduler {
@@ -160,6 +162,7 @@ impl Scheduler {
     ) -> Result<Self, AsyncJobsError> {
         config.validate()?;
         let (mutation_tx, _rx) = watch::channel(0u64);
+        let (control_tx, _control_rx) = watch::channel(0u64);
         Ok(Self {
             store,
             clock,
@@ -167,6 +170,8 @@ impl Scheduler {
             next_id_seq: AtomicU64::new(1),
             mutation_tx,
             mutation_seq: AtomicU64::new(0),
+            control_tx,
+            control_seq: AtomicU64::new(0),
         })
     }
 
@@ -530,7 +535,9 @@ impl Scheduler {
             }
         }
 
-        self.bump_mutation();
+        if !report.delivered.is_empty() || !report.failed.is_empty() {
+            self.bump_observer_mutation();
+        }
         if let Some(storage_error) = first_storage_error {
             return Err(storage_error);
         }
@@ -549,13 +556,17 @@ impl Scheduler {
         mut cancel: JobCancellationToken,
     ) -> Result<(), AsyncJobsError> {
         let _coalesced = self.recover_on_startup(session_id)?;
-        let mut mutations = self.subscribe_mutations();
+        let mut control_mutations = self.control_tx.subscribe();
 
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
             let report = self.poll_due(session_id, host.as_ref()).await?;
+            // Mark control mutations seen before computing `next_fire_at` so schedule edits
+            // arriving afterwards wake `select!`, while `poll_due`'s own delivery or busy
+            // rollback never triggers a redundant poll or bypasses `busy_retry_ms`.
+            let _seen = *control_mutations.borrow_and_update();
             let now = self.now_unix_ms();
             let sleep_ms = if report.deferred_busy.is_empty() {
                 self.next_fire_at(session_id)?
@@ -572,14 +583,22 @@ impl Scheduler {
             };
             tokio::pin!(sleep_fut);
 
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Ok(()),
-                () = &mut sleep_fut => {}
-                changed = mutations.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
+            if report.deferred_busy.is_empty() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(()),
+                    () = &mut sleep_fut => {}
+                    changed = control_mutations.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
                     }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(()),
+                    () = &mut sleep_fut => {}
                 }
             }
         }
@@ -632,6 +651,15 @@ impl Scheduler {
     }
 
     fn bump_mutation(&self) {
+        self.bump_observer_mutation();
+        let next_control = self
+            .control_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let _previous = self.control_tx.send_replace(next_control);
+    }
+
+    fn bump_observer_mutation(&self) {
         let next = self
             .mutation_seq
             .fetch_add(1, Ordering::AcqRel)

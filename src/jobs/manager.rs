@@ -25,7 +25,7 @@ pub use self::{
     },
 };
 use self::{
-    state::{ManagedJobRecord, ManagerState},
+    state::{ManagedJobRecord, ManagerState, SettlementReceiver},
     worker::spawn_worker_task,
 };
 use crate::{
@@ -198,20 +198,28 @@ impl AsyncJobManager {
             }
             let waited = settlement_rx.wait_for(Option::is_some).await;
             match waited {
-                Ok(guard) => guard.clone().unwrap_or(JobOutcome::Cancelled {
-                    reason: Some("job settlement closed".to_owned()),
+                Ok(guard) => guard.clone().unwrap_or_else(|| {
+                    (
+                        JobOutcome::Cancelled {
+                            reason: Some("job settlement closed".to_owned()),
+                        },
+                        initial_snapshot.clone(),
+                    )
                 }),
-                Err(_) => JobOutcome::Cancelled {
-                    reason: Some("job settlement dropped".to_owned()),
-                },
+                Err(_) => (
+                    JobOutcome::Cancelled {
+                        reason: Some("job settlement dropped".to_owned()),
+                    },
+                    initial_snapshot.clone(),
+                ),
             }
         };
 
         match race_job_settlement(settlement_wait, Some(wait_ms), external_cancel).await {
-            SettlementRaceResult::Settled(outcome) => {
+            SettlementRaceResult::Settled((outcome, settled_snapshot)) => {
                 let snapshot = self
                     .release_foreground_job_for_generation(&job_id, generation)
-                    .unwrap_or(initial_snapshot);
+                    .unwrap_or(settled_snapshot);
                 Ok(ForegroundOutcome::Settled { snapshot, outcome })
             }
             SettlementRaceResult::ImmediateBackground => {
@@ -230,13 +238,18 @@ impl AsyncJobManager {
                 })
             }
             SettlementRaceResult::Cancelled => {
-                let _outcome = self.cancel_job_for_generation(
-                    &job_id,
-                    generation,
-                    Some("cancelled during foreground wait"),
-                );
                 let snapshot = self
-                    .release_foreground_job_for_generation(&job_id, generation)
+                    .cancel_and_release_foreground_job_for_generation(
+                        &job_id,
+                        generation,
+                        Some("cancelled during foreground wait"),
+                    )
+                    .or_else(|| {
+                        settlement_rx
+                            .borrow()
+                            .as_ref()
+                            .map(|(_, snap)| snap.clone())
+                    })
                     .unwrap_or(initial_snapshot);
                 Ok(ForegroundOutcome::Cancelled { snapshot })
             }
@@ -591,45 +604,50 @@ impl AsyncJobManager {
         Ok(cancelled)
     }
 
-    fn cancel_job_for_generation(
+    fn cancel_and_release_foreground_job_for_generation(
         &self,
         job_id: &JobId,
         generation: JobGeneration,
         reason: Option<&str>,
-    ) -> CancelOutcome {
+    ) -> Option<JobSnapshot> {
         let now = self.now_unix_ms();
         let redacted_reason = reason.map(|text| {
             let cleaned = self.inner.config.redactor.sanitize_and_redact(text);
             truncate_utf8_bytes(&cleaned, MAX_JOB_ERROR_BYTES).0
         });
         let mut state = self.lock_state();
-        let Some(record) = state.jobs.get_mut(job_id) else {
-            return CancelOutcome::NotFound;
+        let mut changed = false;
+        let is_foreground = {
+            let record = state.jobs.get_mut(job_id)?;
+            if record.generation != generation {
+                return None;
+            }
+            if !record.status.is_terminal() {
+                record.apply_cancel(redacted_reason, now, &self.inner.config.redactor);
+                changed = true;
+            }
+            record.placement == JobPlacement::Foreground
         };
-        if record.generation != generation {
-            return CancelOutcome::NotFound;
+        if is_foreground {
+            if let Some(record) = state.jobs.remove(job_id) {
+                let snap = record.snapshot(now);
+                state.cursors.forget_job(&record.id, record.generation);
+                self.bump_change_locked(&mut state);
+                return Some(snap);
+            }
+            return None;
         }
-        if record.status.is_terminal() {
-            return CancelOutcome::AlreadyTerminal {
-                status: record.status,
-            };
+        let snap = state.jobs.get(job_id).map(|record| record.snapshot(now));
+        if changed {
+            self.bump_change_locked(&mut state);
         }
-        record.apply_cancel(redacted_reason, now, &self.inner.config.redactor);
-        self.bump_change_locked(&mut state);
-        CancelOutcome::Cancelled
+        snap
     }
 
     fn register_internal(
         &self,
         spec: JobSpec,
-    ) -> Result<
-        (
-            JobSnapshot,
-            JobCancellationToken,
-            watch::Receiver<Option<JobOutcome>>,
-        ),
-        AsyncJobsError,
-    > {
+    ) -> Result<(JobSnapshot, JobCancellationToken, SettlementReceiver), AsyncJobsError> {
         let now = self.now_unix_ms();
         let cleaned_label = self
             .inner

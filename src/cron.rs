@@ -12,7 +12,7 @@ mod calendar;
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::calendar::{
     MAX_CALENDAR_YEAR, MIN_CALENDAR_YEAR, UtcDateTime, days_in_month, format_unix_ms_rfc3339,
@@ -61,7 +61,7 @@ const WEEKDAY_NAMES: &[(&str, u8)] = &[
 ];
 
 /// Pure-Rust validated 5-field UTC cron expression.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronExpression {
     raw: String,
     minutes: u64,
@@ -71,6 +71,15 @@ pub struct CronExpression {
     days_of_week: u8,
     day_of_month_restricted: bool,
     weekday_restricted: bool,
+}
+
+impl Serialize for CronExpression {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.raw)
+    }
 }
 
 impl<'de> Deserialize<'de> for CronExpression {

@@ -19,7 +19,9 @@ use oms_async_jobs::{
     WaitToolConfig, WaitToolDetails, execute_jobs_command, parse_jobs_command, render_jobs_report,
 };
 use oms_contracts::{
-    BranchId, CapabilitySpec, LogicalCallId, SessionId, ToolInvocation, ToolProgressUpdate, TurnId,
+    ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
+    ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch, SessionId, ToolInvocation,
+    ToolProgressUpdate, TurnId,
 };
 use oms_sdk::{
     CancelSignal, Clock, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter,
@@ -1344,4 +1346,509 @@ async fn wait_tool_handles_progress_sink_errors_and_propagates_progress_cancella
     stop_ticker.store(true, Ordering::Release);
     ticker.await.unwrap();
     assert!(matches!(err, SdkError::Cancelled(_)));
+}
+
+fn make_auth_binding(session_id: SessionId) -> AuthorizationBinding {
+    AuthorizationBinding {
+        module_digest: ArtifactDigest::sha256_of(b"oms-async-jobs"),
+        tool_id: WAIT_TOOL_ID.to_owned(),
+        finalized_op_digest: ContentDigest::sha256_of(b"wait-op"),
+        resolved_resource_ids: Vec::new(),
+        logical_call_id: LogicalCallId::initial(),
+        session_id,
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    }
+}
+
+#[tokio::test]
+async fn wait_tool_denies_empty_or_mismatched_capabilities_fail_closed_with_or_without_binding() {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig::default()).unwrap();
+    let session_one = SessionId::initial();
+    let session_two = session_one.checked_next().unwrap();
+    let wait_tool = WaitTool::new(manager, WaitToolConfig::default()).unwrap();
+
+    // Empty granted_capabilities without an AuthorizationBinding fails closed.
+    let mut empty_unbound = make_invocation(session_one, json!({}));
+    empty_unbound.granted_capabilities.clear();
+    empty_unbound.binding = None;
+    assert!(matches!(
+        wait_tool
+            .execute(
+                empty_unbound,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Empty granted_capabilities with an AuthorizationBinding fails closed.
+    let mut empty_bound = make_invocation(session_one, json!({}));
+    empty_bound.granted_capabilities.clear();
+    empty_bound.binding = Some(make_auth_binding(session_one));
+    assert!(matches!(
+        wait_tool
+            .execute(
+                empty_bound,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Non-SessionRead capability with an AuthorizationBinding fails closed.
+    let mut wrong_cap = make_invocation(session_one, json!({}));
+    wrong_cap.binding = Some(make_auth_binding(session_one));
+    wrong_cap.granted_capabilities = vec![CapabilitySpec::SessionAppend {
+        session_scope: Some(session_one),
+    }];
+    assert!(matches!(
+        wait_tool
+            .execute(
+                wrong_cap,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // AuthorizationBinding targeting a different session fails closed even with wildcard SessionRead.
+    let mut mismatched_binding = make_invocation(session_one, json!({}));
+    mismatched_binding.binding = Some(make_auth_binding(session_two));
+    mismatched_binding.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: None,
+    }];
+    assert!(matches!(
+        wait_tool
+            .execute(
+                mismatched_binding,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Matching SessionRead grant + matching binding succeeds.
+    let mut valid_bound = make_invocation(session_one, json!({}));
+    valid_bound.binding = Some(make_auth_binding(session_one));
+    let output = wait_tool
+        .execute(
+            valid_bound,
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let details: WaitToolDetails = serde_json::from_value(output.details_json).unwrap();
+    assert_eq!(details.outcome, WaitOutcome::NothingToWaitFor);
+}
+
+#[tokio::test]
+async fn wait_tool_surfaces_jobs_evicted_in_flight_for_settled_and_idle_timeout_outcomes() {
+    let clock = Arc::new(FixedClock::new(100_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            retention_ms: 50,
+            consumed_eviction_ms: 50,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let session = SessionId::initial();
+    let wait_tool = WaitTool::new(
+        manager.clone(),
+        WaitToolConfig {
+            ladder: WaitIdleLadderConfig {
+                steps_ms: vec![40, 200],
+                reset_after_gap_ms: 60_000,
+                hard_max_wait_ms: 5_000,
+            },
+            settle_coalesce_ms: 0,
+            ..WaitToolConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Settled path: watched job completes and is evicted while wait is in flight.
+    let (evicted_in_flight, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "ephemeral worker"))
+        .unwrap();
+    let mgr_clone = manager.clone();
+    let clock_clone = clock.clone();
+    let evicted_id = evicted_in_flight.id.clone();
+    let evictor = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        mgr_clone
+            .complete_job(&evicted_id, "finished rapidly", Some(0))
+            .unwrap();
+        clock_clone.advance_ms(100);
+        assert_eq!(mgr_clone.evict_expired(), 1);
+    });
+
+    let settled_out = wait_tool
+        .execute(
+            make_invocation(
+                session,
+                json!({ "job_ids": [evicted_in_flight.id.as_str()] }),
+            ),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    evictor.await.unwrap();
+
+    let settled_details: WaitToolDetails =
+        serde_json::from_value(settled_out.details_json).unwrap();
+    assert_eq!(settled_details.outcome, WaitOutcome::Settled);
+    assert_eq!(
+        settled_details.settled_job_ids,
+        vec![evicted_in_flight.id.clone()]
+    );
+    assert_eq!(settled_details.evicted.len(), 1);
+    assert_eq!(settled_details.evicted[0].id, evicted_in_flight.id);
+    assert_eq!(settled_details.evicted[0].status, JobStatus::Completed);
+    let settled_text = match &settled_out.content_blocks[0] {
+        ContentBlock::Text { text } => text.as_str(),
+        other => panic!("expected text content block, got {other:?}"),
+    };
+    assert!(settled_text.contains("Settled 1 job(s)"));
+    assert!(settled_text.contains(evicted_in_flight.id.as_str()));
+    assert!(settled_text.contains("evicted: expired"));
+
+    // IdleTimeout path in WaitMode::All: one watched job completes and is evicted while sibling stays running.
+    let (job_fast, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "fast evicted sibling"))
+        .unwrap();
+    let (job_slow, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "slow active sibling"))
+        .unwrap();
+    let mgr_two = manager.clone();
+    let clock_two = clock.clone();
+    let fast_id = job_fast.id.clone();
+    let sibling_evictor = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        mgr_two
+            .complete_job(&fast_id, "fast finished", Some(0))
+            .unwrap();
+        clock_two.advance_ms(100);
+        assert_eq!(mgr_two.evict_expired(), 1);
+    });
+
+    let timeout_out = wait_tool
+        .execute(
+            make_invocation(
+                session,
+                json!({
+                    "job_ids": [job_fast.id.as_str(), job_slow.id.as_str()],
+                    "mode": "all"
+                }),
+            ),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    sibling_evictor.await.unwrap();
+
+    let timeout_details: WaitToolDetails =
+        serde_json::from_value(timeout_out.details_json).unwrap();
+    assert_eq!(timeout_details.outcome, WaitOutcome::IdleTimeout);
+    assert_eq!(timeout_details.settled_job_ids, vec![job_fast.id.clone()]);
+    assert_eq!(
+        timeout_details.still_running_job_ids,
+        vec![job_slow.id.clone()]
+    );
+    assert_eq!(timeout_details.evicted.len(), 1);
+    assert_eq!(timeout_details.evicted[0].id, job_fast.id);
+    let timeout_text = match &timeout_out.content_blocks[0] {
+        ContentBlock::Text { text } => text.as_str(),
+        other => panic!("expected text content block, got {other:?}"),
+    };
+    assert!(timeout_text.contains(job_fast.id.as_str()));
+    assert!(timeout_text.contains("evicted: expired"));
+
+    let _ = manager.cancel_job(&job_slow.id, None, None).unwrap();
+}
+
+#[tokio::test]
+async fn wait_tool_resets_idle_ladder_streak_on_untargeted_nothing_to_wait_for() {
+    let clock = Arc::new(FixedClock::new(200_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            retention_ms: 10,
+            consumed_eviction_ms: 10,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let session = SessionId::initial();
+    let wait_tool = WaitTool::new(
+        manager.clone(),
+        WaitToolConfig {
+            ladder: WaitIdleLadderConfig {
+                steps_ms: vec![15, 45, 90],
+                reset_after_gap_ms: 60_000,
+                hard_max_wait_ms: 5_000,
+            },
+            settle_coalesce_ms: 0,
+            ..WaitToolConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Escalate idle streak from step 0 to step 1.
+    let (first_job, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "initial long task"))
+        .unwrap();
+    let first_idle = wait_tool
+        .execute(
+            make_invocation(session, json!({})),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let first_details: WaitToolDetails = serde_json::from_value(first_idle.details_json).unwrap();
+    assert_eq!(first_details.outcome, WaitOutcome::IdleTimeout);
+    assert_eq!(first_details.ladder_step, 0);
+    assert_eq!(wait_tool.current_ladder_step(session), 1);
+
+    // Complete and evict the job so untargeted wait (`job_ids = None`) returns NothingToWaitFor.
+    manager
+        .complete_job(&first_job.id, "done", Some(0))
+        .unwrap();
+    clock.advance_ms(20);
+    assert_eq!(manager.evict_expired(), 1);
+
+    let nothing_out = wait_tool
+        .execute(
+            make_invocation(session, json!({})),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let nothing_details: WaitToolDetails =
+        serde_json::from_value(nothing_out.details_json).unwrap();
+    assert_eq!(nothing_details.outcome, WaitOutcome::NothingToWaitFor);
+    assert_eq!(wait_tool.current_ladder_step(session), 0);
+
+    // A subsequent idle wait on a newly started job begins back at ladder step 0 (15ms).
+    let (second_job, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "fresh follow-up task"))
+        .unwrap();
+    let fresh_idle = wait_tool
+        .execute(
+            make_invocation(session, json!({})),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let fresh_details: WaitToolDetails = serde_json::from_value(fresh_idle.details_json).unwrap();
+    assert_eq!(fresh_details.outcome, WaitOutcome::IdleTimeout);
+    assert_eq!(fresh_details.ladder_step, 0);
+    assert_eq!(fresh_details.applied_window_ms, 15);
+
+    let _ = manager.cancel_job(&second_job.id, None, None).unwrap();
+}
+
+#[tokio::test]
+async fn foreground_terminal_jobs_never_evict_into_background_tombstones_or_return_running_snapshots()
+ {
+    let clock = Arc::new(FixedClock::new(300_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            auto_background: AutoBackgroundConfig::with_threshold_ms(5_000),
+            max_running_jobs: 2,
+            max_retained_jobs: 2,
+            retention_ms: 0,
+            consumed_eviction_ms: 0,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock,
+    )
+    .unwrap();
+    let session = SessionId::initial();
+
+    // Terminal foreground rows must be ignored by evict_expired and evict_one_oldest_terminal.
+    let (fg_job, _) = manager
+        .register_external_job(
+            JobSpec::new(session, JobKind::Bash, "foreground check")
+                .with_placement(JobPlacement::Foreground),
+        )
+        .unwrap();
+    manager.complete_job(&fg_job.id, "fg ok", Some(0)).unwrap();
+
+    assert_eq!(manager.evict_expired(), 0);
+    assert_eq!(manager.evicted_jobs(None).len(), 0);
+    assert!(manager.get_evicted_job(&fg_job.id, None).is_none());
+
+    // Fill max_retained_jobs = 2 with a terminal background job, then register another background
+    // job to force capacity eviction: only the background terminal row may be evicted.
+    let (bg_first, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "background first"))
+        .unwrap();
+    manager
+        .complete_job(&bg_first.id, "bg first done", Some(0))
+        .unwrap();
+    let (bg_second, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "background second"))
+        .unwrap();
+
+    assert_eq!(
+        manager.get_evicted_job(&bg_first.id, None).unwrap().reason,
+        EvictionReason::Capacity
+    );
+    assert!(manager.get_evicted_job(&fg_job.id, None).is_none());
+    let released = manager.release_foreground_job(&fg_job.id).unwrap().unwrap();
+    assert_eq!(released.status, JobStatus::Completed);
+    assert_eq!(released.exit_code, Some(0));
+
+    manager
+        .complete_job(&bg_second.id, "bg second done", Some(0))
+        .unwrap();
+    assert_eq!(manager.evict_expired(), 1);
+
+    // Concurrent evict_expired hammering with retention_ms == 0 must never leak foreground jobs
+    // into tombstones or cause run_with_auto_background to fall back to a Running snapshot.
+    let stop_hammer = Arc::new(AtomicBool::new(false));
+    let hammer_stop = Arc::clone(&stop_hammer);
+    let hammer_mgr = manager.clone();
+    let hammer = tokio::spawn(async move {
+        while !hammer_stop.load(Ordering::Acquire) {
+            let _ = hammer_mgr.evict_expired();
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut foreground_ids = Vec::new();
+    for iteration in 0..40usize {
+        let outcome = manager
+            .run_with_auto_background(
+                JobSpec::new(session, JobKind::Bash, format!("fg-iteration-{iteration}")),
+                None,
+                None,
+                None,
+                |ctx| async move {
+                    ctx.append_output("completed cleanly\n").unwrap();
+                    JobOutcome::Completed {
+                        summary: "fg done".to_owned(),
+                        exit_code: Some(0),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        match outcome {
+            ForegroundOutcome::Settled { snapshot, outcome } => {
+                assert_eq!(snapshot.status, JobStatus::Completed);
+                assert_eq!(snapshot.exit_code, Some(0));
+                assert!(snapshot.finished_at_unix_ms.is_some());
+                assert_eq!(snapshot.result_summary.as_deref(), Some("fg done"));
+                assert!(matches!(outcome, JobOutcome::Completed { .. }));
+                assert!(manager.get_evicted_job(&snapshot.id, None).is_none());
+                foreground_ids.push(snapshot.id);
+            }
+            other => panic!("expected ForegroundOutcome::Settled, got {other:?}"),
+        }
+    }
+
+    stop_hammer.store(true, Ordering::Release);
+    hammer.await.unwrap();
+
+    // Neither evicted_jobs nor WaitTool NothingToWaitFor may ever expose foreground jobs.
+    let evicted_after = manager.evicted_jobs(Some(&JobFilter::for_session(session)));
+    for fg_id in &foreground_ids {
+        assert!(!evicted_after.iter().any(|record| &record.id == fg_id));
+    }
+    let wait_tool = WaitTool::new(manager, WaitToolConfig::default()).unwrap();
+    let wait_out = wait_tool
+        .execute(
+            make_invocation(session, json!({})),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let wait_details: WaitToolDetails = serde_json::from_value(wait_out.details_json).unwrap();
+    assert_eq!(wait_details.outcome, WaitOutcome::NothingToWaitFor);
+    for fg_id in &foreground_ids {
+        assert!(
+            !wait_details
+                .evicted
+                .iter()
+                .any(|record| &record.id == fg_id)
+        );
+    }
+}
+
+#[test]
+fn job_manager_redacts_prefixed_env_header_and_database_url_secrets_across_labels_output_and_widgets()
+ {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig::default()).unwrap();
+    let session = SessionId::initial();
+    let (job, _) = manager
+        .register_external_job(JobSpec::new(
+            session,
+            JobKind::Bash,
+            "DB_PASSWORD=joblabelpass99 GITHUB_TOKEN=ghcustomtoken99 psql postgres://svc:pgurlpass99@db.internal:5432/prod",
+        ))
+        .unwrap();
+    manager
+        .append_output(
+            &job.id,
+            "X-Auth-Token: outhdrsecret99 redis://:redisoutpass99@cache.internal:6379/0\n",
+        )
+        .unwrap();
+    manager
+        .update_widget_view(
+            &job.id,
+            JobWidgetView {
+                title: "Sync".to_owned(),
+                headline: None,
+                stage: Some("OPENAI_API_KEY=widgetopenaikey99 amqp://u:amqppass99@mq/v".to_owned()),
+                blocks: Vec::new(),
+                state: JobWidgetState::Live,
+                updated_at_unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let failed = manager
+        .fail_job(&job.id, "AWS_SECRET_KEY=errsecretkey99", Some(1))
+        .unwrap();
+    let page = manager
+        .read_output_lines(&job.id, 1, 10, false, None)
+        .unwrap();
+    let widget = manager.job_widget_snapshot(&job.id, None).unwrap();
+
+    for secret in [
+        "joblabelpass99",
+        "ghcustomtoken99",
+        "pgurlpass99",
+        "outhdrsecret99",
+        "redisoutpass99",
+        "widgetopenaikey99",
+        "amqppass99",
+        "errsecretkey99",
+    ] {
+        assert!(!job.label.contains(secret));
+        assert!(!page.lines[0].text.contains(secret));
+        assert!(
+            !widget
+                .widget
+                .as_ref()
+                .unwrap()
+                .stage
+                .as_deref()
+                .unwrap_or("")
+                .contains(secret)
+        );
+        assert!(
+            !failed
+                .error_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains(secret)
+        );
+    }
 }

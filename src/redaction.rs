@@ -40,16 +40,35 @@ const KNOWN_TOKEN_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
+const MAX_URL_SCHEME_LEN: usize = 32;
+
 const SENSITIVE_KEYS: &[&str] = &[
+    "secret_access_key",
+    "secret-access-key",
     "api_key",
+    "api-key",
     "apikey",
+    "access_key",
+    "access-key",
     "access_token",
+    "access-token",
     "refresh_token",
+    "refresh-token",
     "id_token",
+    "id-token",
     "auth_token",
+    "auth-token",
     "client_secret",
+    "client-secret",
     "private_key",
+    "private-key",
     "secret_key",
+    "secret-key",
+    "signing_key",
+    "signing-key",
+    "signing_secret",
+    "signing-secret",
+    "passphrase",
     "secret",
     "password",
     "passwd",
@@ -185,13 +204,15 @@ pub fn scrub_generic_secret_patterns(input: &str) -> String {
             continue;
         }
 
-        if let Some((prefix_len, secret_len)) = match_url_userinfo(tail) {
-            if let Some(prefix) = tail.get(..prefix_len) {
-                output.push_str(prefix);
+        if is_scheme_boundary(input, index) {
+            if let Some((prefix_len, secret_len)) = match_url_userinfo(tail) {
+                if let Some(prefix) = tail.get(..prefix_len) {
+                    output.push_str(prefix);
+                }
+                output.push_str(REDACTED_MARKER);
+                index = index.saturating_add(prefix_len).saturating_add(secret_len);
+                continue;
             }
-            output.push_str(REDACTED_MARKER);
-            index = index.saturating_add(prefix_len).saturating_add(secret_len);
-            continue;
         }
 
         if is_token_boundary(input, index) {
@@ -200,7 +221,9 @@ pub fn scrub_generic_secret_patterns(input: &str) -> String {
                 index = index.saturating_add(token_len);
                 continue;
             }
+        }
 
+        if is_sensitive_key_boundary(input, index) {
             if let Some((prefix_len, secret_len)) = match_sensitive_assignment(tail) {
                 if let Some(prefix) = tail.get(..prefix_len) {
                     output.push_str(prefix);
@@ -232,6 +255,36 @@ fn is_token_boundary(input: &str, byte_index: usize) -> bool {
         .chars()
         .next_back()
         .is_none_or(|prev| !prev.is_ascii_alphanumeric() && prev != '_' && prev != '-')
+}
+
+fn is_scheme_boundary(input: &str, byte_index: usize) -> bool {
+    if byte_index == 0 {
+        return true;
+    }
+    let Some(before) = input.get(..byte_index) else {
+        return true;
+    };
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|prev| !prev.is_ascii_alphanumeric() && !matches!(prev, '+' | '-' | '.'))
+}
+
+fn is_sensitive_key_boundary(input: &str, byte_index: usize) -> bool {
+    if byte_index == 0 {
+        return true;
+    }
+    let Some(before) = input.get(..byte_index) else {
+        return true;
+    };
+    let Some(prev) = before.chars().next_back() else {
+        return true;
+    };
+    if !prev.is_ascii_alphanumeric() {
+        return true;
+    }
+    let next = input.get(byte_index..).and_then(|tail| tail.chars().next());
+    prev.is_ascii_lowercase() && next.is_some_and(|ch| ch.is_ascii_uppercase())
 }
 
 fn match_pem_private_key(tail: &str) -> Option<usize> {
@@ -295,26 +348,40 @@ fn match_auth_scheme(tail: &str, at_boundary: bool) -> Option<(usize, usize)> {
 }
 
 fn match_url_userinfo(tail: &str) -> Option<(usize, usize)> {
-    let scheme_end = if tail
-        .get(..8)
-        .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
-    {
-        8
-    } else if tail
-        .get(..7)
-        .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
-    {
-        7
-    } else {
+    let bytes = tail.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
         return None;
-    };
+    }
+    let scheme_len = bytes
+        .iter()
+        .take(MAX_URL_SCHEME_LEN)
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        .count();
+    let scheme_end = scheme_len.saturating_add(3);
+    if tail.get(scheme_len..scheme_end) != Some("://") {
+        return None;
+    }
     let authority_tail = tail.get(scheme_end..)?;
     let authority_len = authority_tail
         .bytes()
         .take_while(|byte| {
             !matches!(
                 byte,
-                b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+                b'/' | b'?'
+                    | b'#'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b';'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'<'
+                    | b'>'
             )
         })
         .count();
@@ -413,7 +480,7 @@ fn match_sensitive_assignment(tail: &str) -> Option<(usize, usize)> {
                 .count();
             (1usize, inner_len)
         } else {
-            (0usize, scan_secret_value(value_tail))
+            (0usize, scan_assignment_value(value_tail))
         };
         if secret_len >= 4 {
             return Some((cursor.saturating_add(quote_offset), secret_len));
@@ -428,6 +495,32 @@ fn scan_secret_value(value_tail: &str) -> usize {
         .take_while(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~' | b':')
+        })
+        .count()
+}
+
+fn scan_assignment_value(value_tail: &str) -> usize {
+    value_tail
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-'
+                        | b'.'
+                        | b'+'
+                        | b'/'
+                        | b'='
+                        | b'~'
+                        | b':'
+                        | b'!'
+                        | b'@'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'^'
+                        | b'*'
+                )
         })
         .count()
 }
@@ -501,5 +594,107 @@ mod tests {
         assert!(!cleaned.contains('\u{202E}'));
         assert!(!cleaned.contains("sk-1234567890abcdef"));
         assert!(cleaned.contains(REDACTED_MARKER));
+    }
+
+    #[test]
+    fn redactor_scrubs_prefixed_env_and_header_secret_assignments_without_corrupting_benign_text() {
+        let redactor = SecretRedactor::new();
+        let sample = concat!(
+            "DB_PASSWORD=mysecret123 ",
+            "POSTGRES_PASSWORD=pg_secret_456 ",
+            "OPENAI_API_KEY=custom-key-1234 ",
+            "AWS_SECRET_KEY=aws-secret-7890 ",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG ",
+            "GITHUB_TOKEN=custom1234 ",
+            "X-Auth-Token: secret1234\n",
+            "X-Custom-Api-Key: custom-header-9999\n",
+            "Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNDU=\n",
+            "{\"DB_PASSWORD\": \"json-secret-1234\", \"OPENAI_API_KEY\": \"json-key-5678\"} ",
+            "dbPassword=camel-secret-1234 ",
+            "--api-key=cli-flag-secret-1234 ",
+            "max_tokens=4096 token_count=12 password_policy=strict normal_var=hello"
+        );
+        let redacted = redactor.redact(sample);
+        for leaked in [
+            "mysecret123",
+            "pg_secret_456",
+            "custom-key-1234",
+            "aws-secret-7890",
+            "wJalrXUtnFEMI/K7MDENG",
+            "custom1234",
+            "secret1234",
+            "custom-header-9999",
+            "dXNlcjpwYXNzMTIzNDU=",
+            "json-secret-1234",
+            "json-key-5678",
+            "camel-secret-1234",
+            "cli-flag-secret-1234",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "expected secret `{leaked}` to be redacted from: {redacted}"
+            );
+        }
+        assert!(redacted.contains("DB_PASSWORD=[REDACTED]"));
+        assert!(redacted.contains("POSTGRES_PASSWORD=[REDACTED]"));
+        assert!(redacted.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(redacted.contains("AWS_SECRET_KEY=[REDACTED]"));
+        assert!(redacted.contains("AWS_SECRET_ACCESS_KEY=[REDACTED]"));
+        assert!(redacted.contains("GITHUB_TOKEN=[REDACTED]"));
+        assert!(redacted.contains("X-Auth-Token: [REDACTED]"));
+        assert!(redacted.contains("X-Custom-Api-Key: [REDACTED]"));
+        assert!(redacted.contains("Proxy-Authorization: Basic [REDACTED]"));
+        assert!(redacted.contains("\"DB_PASSWORD\": \"[REDACTED]\""));
+        assert!(redacted.contains("max_tokens=4096"));
+        assert!(redacted.contains("token_count=12"));
+        assert!(redacted.contains("password_policy=strict"));
+        assert!(redacted.contains("normal_var=hello"));
+    }
+
+    #[test]
+    fn redactor_scrubs_userinfo_passwords_across_non_http_uri_schemes() {
+        let redactor = SecretRedactor::new();
+        let sample = concat!(
+            "DATABASE_URL=postgres://alice:pgpass123@db.internal:5432/prod ",
+            "postgresql://bob:pgpass456@db.internal:5432/prod ",
+            "redis://:redissecret789@cache.internal:6379/0 ",
+            "rediss://default:redisssecret@cache.internal:6380/0 ",
+            "mongodb://muser:mongosecret@mongo.internal:27017/app ",
+            "mongodb+srv://muser:srvsecret@cluster0.example.net/prod ",
+            "amqp://guest:rabbitsecret@mq.internal:5672/%2f ",
+            "wss://wsuser:wssecret@realtime.example.com/stream ",
+            "postgres://nopass@db.internal:5432/prod ",
+            "https://example.com:8080/path?contact=alice@example.com ",
+            "https://example.com:8080,alice@example.com"
+        );
+        let redacted = redactor.redact(sample);
+        for leaked in [
+            "pgpass123",
+            "pgpass456",
+            "redissecret789",
+            "redisssecret",
+            "mongosecret",
+            "srvsecret",
+            "rabbitsecret",
+            "wssecret",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "expected URI password `{leaked}` to be redacted from: {redacted}"
+            );
+        }
+        assert!(
+            redacted.contains("DATABASE_URL=postgres://alice:[REDACTED]@db.internal:5432/prod")
+        );
+        assert!(redacted.contains("postgresql://bob:[REDACTED]@db.internal:5432/prod"));
+        assert!(redacted.contains("redis://:[REDACTED]@cache.internal:6379/0"));
+        assert!(redacted.contains("rediss://default:[REDACTED]@cache.internal:6380/0"));
+        assert!(redacted.contains("mongodb://muser:[REDACTED]@mongo.internal:27017/app"));
+        assert!(redacted.contains("mongodb+srv://muser:[REDACTED]@cluster0.example.net/prod"));
+        assert!(redacted.contains("amqp://guest:[REDACTED]@mq.internal:5672/%2f"));
+        assert!(redacted.contains("wss://wsuser:[REDACTED]@realtime.example.com/stream"));
+        assert!(redacted.contains("postgres://nopass@db.internal:5432/prod"));
+        assert!(redacted.contains("https://example.com:8080/path?contact=alice@example.com"));
+        assert!(redacted.contains("https://example.com:8080,alice@example.com"));
     }
 }
