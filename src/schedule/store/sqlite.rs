@@ -16,7 +16,7 @@ use std::{
 };
 
 use oms_contracts::SessionId;
-use oms_platform_user::private;
+use oms_platform_user::{canonicalize as canonicalize_user_path, private};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
 };
@@ -63,14 +63,30 @@ impl SqliteScheduleStore {
     /// Open or create a private `0600` SQLite WAL schedule store at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AsyncJobsError> {
         let path = path.as_ref();
+        let file_name = path.file_name().ok_or_else(|| {
+            AsyncJobsError::Storage(format!(
+                "schedule sqlite path `{}` has no valid file name",
+                path.display()
+            ))
+        })?;
         let parent_dir = resolve_sqlite_parent_dir(path);
         prepare_trusted_store_dir(parent_dir)?;
+        // Canonicalize the already-verified parent directory so OS-managed root symlinks such as
+        // macOS `/var -> /private/var` do not trip `SQLITE_OPEN_NOFOLLOW`, while keeping the leaf
+        // filename uncanonicalized so leaf and sidecar symlinks remain rejected fail-closed.
+        let canonical_parent = canonicalize_user_path(parent_dir).map_err(|error| {
+            AsyncJobsError::Storage(format!(
+                "failed to canonicalize schedule sqlite directory `{}`: {error}",
+                parent_dir.display()
+            ))
+        })?;
+        let open_path = canonical_parent.join(file_name);
 
         let conn = {
             let _create_guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-            prepare_private_sqlite_file_locked(path)?;
+            prepare_private_sqlite_file_locked(&open_path)?;
             Connection::open_with_flags(
-                path,
+                &open_path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_CREATE
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -80,11 +96,11 @@ impl SqliteScheduleStore {
         };
 
         configure_and_init(&conn, true)?;
-        harden_sqlite_sidecars(path)?;
+        harden_sqlite_sidecars(&open_path)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
-            path: Some(path.to_path_buf()),
+            path: Some(open_path),
         })
     }
 
@@ -908,5 +924,19 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(perm_err, AsyncJobsError::Storage(_)));
+    }
+
+    #[test]
+    fn open_canonicalizes_verified_parent_and_rejects_paths_without_filename() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir.path().join("sub");
+        let store = SqliteScheduleStore::open(nested.join("schedules.sqlite3")).unwrap();
+        let expected = canonicalize_user_path(&nested)
+            .unwrap()
+            .join("schedules.sqlite3");
+        assert_eq!(store.path(), Some(expected.as_path()));
+
+        let no_name_err = SqliteScheduleStore::open(dir.path().join("..")).unwrap_err();
+        assert!(matches!(no_name_err, AsyncJobsError::Storage(_)));
     }
 }
