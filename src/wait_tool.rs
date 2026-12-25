@@ -1,6 +1,8 @@
 //! Unified `wait` tool (`oms_sdk::Tool`) with progressive idle backoff ladder and bounded
 //! max-wait timeout (`P1-24`, RFC-0001 §4.3–§4.4).
 
+mod render;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
@@ -16,12 +18,12 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use self::render::render_wait_summary;
+pub use self::render::wait_input_schema_json;
 use crate::{
     error::AsyncJobsError,
     ids::{JobId, JobOwnerId},
-    jobs::{
-        AsyncJobManager, EvictedJobRecord, JobFilter, JobStatus, command::format_duration_compact,
-    },
+    jobs::{AsyncJobManager, EvictedJobRecord, JobFilter, JobStatus},
     ring_buffer::OutputLine,
     widgets::JobWidgetSnapshot,
 };
@@ -232,40 +234,6 @@ struct IdleStreakState {
     consecutive_idle_waits: u32,
 }
 
-/// Return the JSON Schema describing [`WaitInput`].
-pub fn wait_input_schema_json() -> serde_json::Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "job_ids": {
-                "type": "array",
-                "items": { "type": "string", "minLength": 1, "maxLength": 128 },
-                "minItems": 1,
-                "maxItems": MAX_WAIT_JOB_IDS,
-                "description": "Specific async job IDs to wait on. Omit to wait on any active job in the session."
-            },
-            "mode": {
-                "type": "string",
-                "enum": ["any", "all"],
-                "default": "any",
-                "description": "Whether to return when any watched job finishes ('any') or only once all watched jobs settle ('all')."
-            },
-            "max_wait_ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_WAIT_TIMEOUT_MS,
-                "description": "Optional per-call upper bound (ms) on how long to block before returning an idle update."
-            },
-            "include_output_tail": {
-                "type": "boolean",
-                "default": true,
-                "description": "Include incremental new output lines from running jobs on idle timeout."
-            }
-        }
-    })
-}
-
 /// Unified Slot 3 `wait` tool (`oms_sdk::Tool`) over an [`AsyncJobManager`].
 #[derive(Debug)]
 pub struct WaitTool {
@@ -326,10 +294,13 @@ impl WaitTool {
         &self,
         session_id: SessionId,
         watched_ids: &[JobId],
+        filter: &JobFilter,
         requested_max_wait_ms: Option<u64>,
         now_unix_ms: u64,
     ) -> (usize, u64) {
-        let took_foreground_credit = self.manager.take_foreground_window_credit(watched_ids);
+        let took_foreground_credit = self
+            .manager
+            .take_foreground_window_credit(watched_ids, Some(filter));
         let base_step = {
             let mut guard = self.streaks.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.get(&session_id).copied() {
@@ -474,18 +445,26 @@ impl Tool for WaitTool {
             }
             let mut live = Vec::new();
             let mut evicted = Vec::new();
+            let mut missing = Vec::new();
             for job_id in deduped {
                 if self.manager.get_job(&job_id, Some(&filter)).is_some() {
                     live.push(job_id);
                 } else if let Some(tombstone) = self.manager.get_evicted_job(&job_id, Some(&filter))
                 {
                     evicted.push(tombstone);
+                } else {
+                    missing.push(job_id);
                 }
             }
-            if live.is_empty() && evicted.is_empty() {
-                return Err(SdkError::NotFound(
-                    "none of the requested job_ids exist in this session scope".to_owned(),
-                ));
+            if !missing.is_empty() {
+                let missing_list = missing
+                    .iter()
+                    .map(JobId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(SdkError::NotFound(format!(
+                    "requested job_id(s) not found in this session scope: {missing_list}"
+                )));
             }
             if live.is_empty() {
                 self.reset_streak(invocation.session_id);
@@ -507,14 +486,15 @@ impl Tool for WaitTool {
             }
             (live, evicted)
         } else {
-            // Immediately surface undelivered terminal jobs for this session before blocking.
+            // Immediately surface undelivered terminal jobs for `WaitMode::Any`, or for
+            // `WaitMode::All` when no active jobs remain running in this session scope.
             let undelivered = self.manager.undelivered_terminal_jobs(Some(&filter));
-            if !undelivered.is_empty() {
+            let running = self.manager.running_jobs(Some(&filter));
+            if !undelivered.is_empty() && (input.mode == WaitMode::Any || running.is_empty()) {
                 let settled_ids: Vec<JobId> =
                     undelivered.iter().map(|snap| snap.id.clone()).collect();
-                let _consumed = self.manager.mark_consumed(&settled_ids);
+                let _consumed = self.manager.mark_consumed(&settled_ids, Some(&filter));
                 self.reset_streak(invocation.session_id);
-                let running = self.manager.running_jobs(Some(&filter));
                 let still_running_ids: Vec<JobId> =
                     running.iter().map(|snap| snap.id.clone()).collect();
                 let mut widget_snaps = Vec::new();
@@ -540,7 +520,6 @@ impl Tool for WaitTool {
                 return build_wait_output(&details, text);
             }
 
-            let running = self.manager.running_jobs(Some(&filter));
             if running.is_empty() {
                 let evicted: Vec<EvictedJobRecord> = self
                     .manager
@@ -564,10 +543,22 @@ impl Tool for WaitTool {
                 let text = render_wait_summary(&details);
                 return build_wait_output(&details, text);
             }
-            (
-                running.into_iter().map(|snap| snap.id).collect(),
-                Vec::new(),
-            )
+
+            let mut watched = Vec::with_capacity(undelivered.len().saturating_add(running.len()));
+            let mut seen = BTreeSet::new();
+            if input.mode == WaitMode::All {
+                for snap in undelivered {
+                    if seen.insert(snap.id.clone()) {
+                        watched.push(snap.id);
+                    }
+                }
+            }
+            for snap in running {
+                if seen.insert(snap.id.clone()) {
+                    watched.push(snap.id);
+                }
+            }
+            (watched, Vec::new())
         };
 
         // Subscribe BEFORE checking completion so no concurrent settlement can be missed.
@@ -588,6 +579,7 @@ impl Tool for WaitTool {
         let (applied_step, applied_window_ms) = self.resolve_window(
             invocation.session_id,
             &watched_ids,
+            &filter,
             input.max_wait_ms,
             started_unix_ms,
         );
@@ -595,6 +587,7 @@ impl Tool for WaitTool {
         let wait_started = tokio::time::Instant::now();
         let deadline = tokio::time::sleep(Duration::from_millis(applied_window_ms));
         tokio::pin!(deadline);
+        let mut progress_enabled = true;
 
         let settled_before_deadline = loop {
             tokio::select! {
@@ -609,23 +602,33 @@ impl Tool for WaitTool {
                     if is_wait_satisfied(&self.manager, &watched_ids, &filter, input.mode) {
                         break true;
                     }
-                    let running_count = watched_ids
-                        .iter()
-                        .filter(|id| {
-                            self.manager
-                                .get_job(id, Some(&filter))
-                                .is_some_and(|snap| snap.status == JobStatus::Running)
-                        })
-                        .count();
-                    let progress_res = ctx
-                        .progress
-                        .emit(
-                            format!("waiting on {running_count} running job(s)"),
-                            None,
-                            None,
-                        )
-                        .await;
-                    drop(progress_res);
+                    if progress_enabled {
+                        let running_count = watched_ids
+                            .iter()
+                            .filter(|id| {
+                                self.manager
+                                    .get_job(id, Some(&filter))
+                                    .is_some_and(|snap| snap.status == JobStatus::Running)
+                            })
+                            .count();
+                        match ctx
+                            .progress
+                            .emit(
+                                format!("waiting on {running_count} running job(s)"),
+                                None,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(err @ SdkError::Cancelled(_)) => return Err(err),
+                            Err(_sink_error) => {
+                                // Progress notifications are advisory; stop emitting after a sink
+                                // error rather than aborting the wait on active background jobs.
+                                progress_enabled = false;
+                            }
+                        }
+                    }
                 }
                 () = &mut deadline => {
                     break is_wait_satisfied(&self.manager, &watched_ids, &filter, input.mode);
@@ -706,6 +709,7 @@ impl Tool for WaitTool {
                         &reader_key,
                         job_id,
                         self.config.tail_lines_per_job,
+                        Some(&filter),
                     ) {
                         tails.push(JobElapsedTail {
                             job_id: job_id.clone(),
@@ -762,7 +766,7 @@ impl WaitTool {
                 widget_snaps.push(snap);
             }
         }
-        let _consumed = self.manager.mark_consumed(&settled_ids);
+        let _consumed = self.manager.mark_consumed(&settled_ids, Some(args.filter));
         self.reset_streak(args.session_id);
         let details = WaitToolDetails {
             outcome: WaitOutcome::Settled,
@@ -842,73 +846,4 @@ fn authorize_session_read(
         )));
     }
     Ok(())
-}
-
-fn render_wait_summary(details: &WaitToolDetails) -> String {
-    match details.outcome {
-        WaitOutcome::NothingToWaitFor => {
-            if details.evicted.is_empty() {
-                "Nothing to wait for: no running or undelivered async jobs.".to_owned()
-            } else {
-                let mut lines = vec!["Nothing to wait for. Recently finished:".to_owned()];
-                for record in &details.evicted {
-                    lines.push(format!(
-                        "- {} [{}|{}] {}",
-                        record.id, record.kind, record.status, record.label
-                    ));
-                }
-                lines.join("\n")
-            }
-        }
-        WaitOutcome::Settled => {
-            let mut lines = vec![format!(
-                "Settled {} job(s) ({} still running).",
-                details.settled_job_ids.len(),
-                details.still_running_job_ids.len()
-            )];
-            for snap in &details.jobs {
-                lines.push(format!(
-                    "- {} [{}|{}] {} ({}){}",
-                    snap.job_id,
-                    snap.kind,
-                    snap.status,
-                    snap.display_name,
-                    format_duration_compact(snap.elapsed_ms),
-                    if snap.tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", snap.tail)
-                    }
-                ));
-            }
-            lines.join("\n")
-        }
-        WaitOutcome::IdleTimeout => {
-            let mut lines = vec![format!(
-                "No watched job finished after {} ({} running; next idle window {}).",
-                format_duration_compact(details.applied_window_ms),
-                details.still_running_job_ids.len(),
-                format_duration_compact(details.next_window_ms)
-            )];
-            for snap in &details.jobs {
-                lines.push(format!(
-                    "- {} [{}|{}] {} ({})",
-                    snap.job_id,
-                    snap.kind,
-                    snap.status,
-                    snap.display_name,
-                    format_duration_compact(snap.elapsed_ms),
-                ));
-            }
-            for tail in &details.tails {
-                if !tail.lines.is_empty() {
-                    lines.push(format!("New output for `{}`:", tail.job_id));
-                    for line in &tail.lines {
-                        lines.push(format!("  {:>5} | {}", line.line_number, line.text));
-                    }
-                }
-            }
-            lines.join("\n")
-        }
-    }
 }

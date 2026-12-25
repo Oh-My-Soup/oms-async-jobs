@@ -270,6 +270,8 @@ fn sanitize_widget_block(block: &mut JobWidgetBlock, redactor: &SecretRedactor) 
         JobWidgetBlock::Spark {
             label,
             values,
+            min,
+            max,
             marks,
             last,
             ..
@@ -277,22 +279,39 @@ fn sanitize_widget_block(block: &mut JobWidgetBlock, redactor: &SecretRedactor) 
             *label =
                 truncate_utf8_bytes(&redactor.sanitize_and_redact(label), MAX_HUD_TEXT_BYTES).0;
             *last = truncate_utf8_bytes(&redactor.sanitize_and_redact(last), 64).0;
+            values.retain(|value| value.is_finite());
             if values.len() > MAX_WIDGET_SPARK_POINTS {
                 let keep_from = values.len().saturating_sub(MAX_WIDGET_SPARK_POINTS);
                 values.drain(..keep_from);
             }
+            if !min.is_finite() {
+                *min = values.iter().copied().reduce(f64::min).unwrap_or(0.0);
+            }
+            if !max.is_finite() {
+                *max = values.iter().copied().reduce(f64::max).unwrap_or(0.0);
+            }
+            if *min > *max {
+                std::mem::swap(min, max);
+            }
+            marks.retain(|mark| mark.value.is_finite());
             marks.truncate(MAX_WIDGET_BLOCK_ITEMS);
             for mark in marks {
                 mark.label = truncate_utf8_bytes(&redactor.sanitize_and_redact(&mark.label), 64).0;
             }
         }
-        JobWidgetBlock::Bars { label, items, .. } => {
+        JobWidgetBlock::Bars { label, items, max } => {
             *label =
                 truncate_utf8_bytes(&redactor.sanitize_and_redact(label), MAX_HUD_TEXT_BYTES).0;
             items.truncate(MAX_WIDGET_BLOCK_ITEMS);
-            for item in items {
+            for item in items.iter_mut() {
                 item.label = truncate_utf8_bytes(&redactor.sanitize_and_redact(&item.label), 64).0;
                 item.text = truncate_utf8_bytes(&redactor.sanitize_and_redact(&item.text), 64).0;
+                if !item.value.is_finite() {
+                    item.value = 0.0;
+                }
+            }
+            if !max.is_finite() {
+                *max = items.iter().map(|item| item.value).fold(0.0_f64, f64::max);
             }
         }
         JobWidgetBlock::Meter {
@@ -635,5 +654,109 @@ mod tests {
             format_widget_trend(10.0, 15.0, JobWidgetBetter::Lower, Some("ms")).unwrap();
         assert_eq!(regression.text, "▲ 50%");
         assert_eq!(regression.tone, JobWidgetTone::Error);
+    }
+
+    #[test]
+    fn sanitize_and_bound_scrubs_non_finite_floats_and_roundtrips_json() {
+        let view = JobWidgetView {
+            title: "metrics".to_owned(),
+            headline: None,
+            stage: None,
+            blocks: vec![
+                JobWidgetBlock::Spark {
+                    label: "latency".to_owned(),
+                    values: vec![1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2.5],
+                    min: f64::NAN,
+                    max: f64::INFINITY,
+                    marks: vec![
+                        JobWidgetMark {
+                            value: f64::NAN,
+                            label: "bad-nan".to_owned(),
+                            tone: JobWidgetTone::Warning,
+                        },
+                        JobWidgetMark {
+                            value: 1.5,
+                            label: "target".to_owned(),
+                            tone: JobWidgetTone::Success,
+                        },
+                        JobWidgetMark {
+                            value: f64::NEG_INFINITY,
+                            label: "bad-inf".to_owned(),
+                            tone: JobWidgetTone::Error,
+                        },
+                    ],
+                    last: "2.5 ms".to_owned(),
+                    tone: JobWidgetTone::Info,
+                },
+                JobWidgetBlock::Bars {
+                    label: "shards".to_owned(),
+                    items: vec![
+                        JobWidgetBarItem {
+                            label: "shard-a".to_owned(),
+                            value: f64::NAN,
+                            text: "—".to_owned(),
+                            tone: JobWidgetTone::Muted,
+                        },
+                        JobWidgetBarItem {
+                            label: "shard-b".to_owned(),
+                            value: f64::INFINITY,
+                            text: "—".to_owned(),
+                            tone: JobWidgetTone::Muted,
+                        },
+                        JobWidgetBarItem {
+                            label: "shard-c".to_owned(),
+                            value: 4.0,
+                            text: "4".to_owned(),
+                            tone: JobWidgetTone::Success,
+                        },
+                    ],
+                    max: f64::NAN,
+                },
+                JobWidgetBlock::Meter {
+                    label: "progress".to_owned(),
+                    value_ratio: f64::NAN,
+                    text: "0%".to_owned(),
+                    tone: JobWidgetTone::Neutral,
+                },
+            ],
+            state: JobWidgetState::Live,
+            updated_at_unix_ms: 42,
+        };
+
+        let sanitized = view.sanitize_and_bound(&SecretRedactor::new());
+        let encoded = serde_json::to_string(&sanitized).unwrap();
+        let decoded: JobWidgetView = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, sanitized);
+
+        match &decoded.blocks[0] {
+            JobWidgetBlock::Spark {
+                values,
+                min,
+                max,
+                marks,
+                ..
+            } => {
+                assert_eq!(values, &[1.0, 2.5]);
+                assert_eq!(*min, 1.0);
+                assert_eq!(*max, 2.5);
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0].value, 1.5);
+            }
+            other => panic!("expected Spark block, got {other:?}"),
+        }
+        match &decoded.blocks[1] {
+            JobWidgetBlock::Bars { items, max, .. } => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0].value, 0.0);
+                assert_eq!(items[1].value, 0.0);
+                assert_eq!(items[2].value, 4.0);
+                assert_eq!(*max, 4.0);
+            }
+            other => panic!("expected Bars block, got {other:?}"),
+        }
+        match &decoded.blocks[2] {
+            JobWidgetBlock::Meter { value_ratio, .. } => assert_eq!(*value_ratio, 0.0),
+            other => panic!("expected Meter block, got {other:?}"),
+        }
     }
 }

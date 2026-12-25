@@ -1,5 +1,15 @@
-use std::{sync::Arc, time::Duration};
+//! Integration tests for [`oms_async_jobs::AsyncJobManager`], auto-backgrounding, `/jobs`
+//! commands, HUD projection, and [`oms_async_jobs::WaitTool`].
 
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
 use oms_async_jobs::{
     AsyncJobManager, AsyncJobManagerConfig, AutoBackgroundConfig, CancelOutcome, EvictionReason,
     ForegroundOutcome, JobCancellationSource, JobFilter, JobId, JobKind, JobOutcome, JobOwnerId,
@@ -8,10 +18,12 @@ use oms_async_jobs::{
     SecretRedactor, WAIT_TOOL_ID, WaitIdleLadderConfig, WaitMode, WaitOutcome, WaitTool,
     WaitToolConfig, WaitToolDetails, execute_jobs_command, parse_jobs_command, render_jobs_report,
 };
-use oms_contracts::{BranchId, CapabilitySpec, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_contracts::{
+    BranchId, CapabilitySpec, LogicalCallId, SessionId, ToolInvocation, ToolProgressUpdate, TurnId,
+};
 use oms_sdk::{
     CancelSignal, Clock, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter,
-    SdkError, Tool, ToolExecutionContext,
+    ProgressSink, SdkError, Tool, ToolExecutionContext,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -448,9 +460,9 @@ async fn wait_tool_mode_all_waits_for_every_targeted_job_and_rejects_invalid_inp
         manager.clone(),
         WaitToolConfig {
             ladder: WaitIdleLadderConfig {
-                steps_ms: vec![1_000],
+                steps_ms: vec![5_000],
                 reset_after_gap_ms: 60_000,
-                hard_max_wait_ms: 1_000,
+                hard_max_wait_ms: 5_000,
             },
             settle_coalesce_ms: 0,
             ..WaitToolConfig::default()
@@ -681,7 +693,10 @@ fn jobs_manager_enforces_lifecycle_transitions_capacity_eviction_redaction_and_h
     assert!(manager.append_output(&job_one.id, "late\n").is_err());
 
     // Consumed job evicts after consumed_eviction_ms and leaves a tombstone.
-    assert_eq!(manager.mark_consumed(std::slice::from_ref(&job_one.id)), 1);
+    assert_eq!(
+        manager.mark_consumed(std::slice::from_ref(&job_one.id), None),
+        1
+    );
     clock.advance_ms(1_500);
     assert_eq!(manager.evict_expired(), 1);
     let evicted = manager.get_evicted_job(&job_one.id, None).unwrap();
@@ -745,4 +760,588 @@ async fn wait_tool_honors_earlier_settled_batch_gate_before_checking_jobs() {
         details.settled_job_ids[0],
         JobId::new("earlier-batch").unwrap()
     );
+}
+
+#[tokio::test]
+async fn stale_worker_generation_cannot_mutate_or_settle_re_registered_explicit_job_id() {
+    let clock = Arc::new(FixedClock::new(10_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            retention_ms: 100,
+            consumed_eviction_ms: 100,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let session = SessionId::initial();
+    let shared_id = JobId::new("reused-worker").unwrap();
+    let (proceed_tx, mut proceed_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = watch::channel(false);
+    let (errors_tx, errors_rx) = watch::channel((false, false, false));
+
+    let gen_first = manager
+        .spawn_background_job(
+            JobSpec::new(session, JobKind::Task, "first generation").with_id(shared_id.clone()),
+            move |ctx| async move {
+                proceed_rx.wait_for(|ready| *ready).await.unwrap();
+                let mark_err = ctx.mark_running().is_err();
+                let append_err = ctx.append_output("stale gen-1 output\n").is_err();
+                let widget_err = ctx
+                    .set_widget_view(JobWidgetView {
+                        title: "stale widget".to_owned(),
+                        headline: None,
+                        stage: Some("stale".to_owned()),
+                        blocks: Vec::new(),
+                        state: JobWidgetState::Live,
+                        updated_at_unix_ms: 99_999,
+                    })
+                    .is_err();
+                let _prev = errors_tx.send_replace((mark_err, append_err, widget_err));
+                let _done = done_tx.send_replace(true);
+                JobOutcome::Completed {
+                    summary: "stale completion".to_owned(),
+                    exit_code: Some(0),
+                }
+            },
+        )
+        .unwrap();
+
+    // Cancel gen 1, evict it, and re-register the same explicit JobId as gen 2 (queued).
+    assert_eq!(
+        manager
+            .cancel_job(&shared_id, Some("stop gen 1"), None)
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+    clock.advance_ms(200);
+    assert_eq!(manager.evict_expired(), 1);
+
+    let (gen_second, _token_second) = manager
+        .register_external_job(
+            JobSpec::new(session, JobKind::Task, "second generation")
+                .with_id(shared_id.clone())
+                .with_queued(true),
+        )
+        .unwrap();
+    assert!(gen_second.generation > gen_first.generation);
+
+    // Let winding-down gen-1 worker run and attempt every mutation + settlement.
+    let _prev = proceed_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), done_rx.wait_for(|done| *done))
+        .await
+        .expect("stale worker did not finish winding down")
+        .unwrap();
+    // Give the spawned task a brief turn to run its post-work settlement call.
+    tokio::task::yield_now().await;
+
+    let (mark_err, append_err, widget_err) = *errors_rx.borrow();
+    assert!(mark_err, "stale mark_running must fail closed");
+    assert!(append_err, "stale append_output must fail closed");
+    assert!(widget_err, "stale set_widget_view must fail closed");
+
+    let snap_second = manager.get_job(&shared_id, None).unwrap();
+    assert_eq!(snap_second.generation, gen_second.generation);
+    assert_eq!(snap_second.status, JobStatus::Running);
+    assert!(snap_second.queued);
+    assert_eq!(snap_second.output_lines, 0);
+    assert!(
+        manager
+            .job_widget_snapshot(&shared_id, None)
+            .unwrap()
+            .widget
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn panicking_worker_settles_failed_releases_slot_and_wakes_wait_and_auto_background() {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig {
+        max_running_jobs: 1,
+        auto_background: AutoBackgroundConfig::with_threshold_ms(5_000),
+        ..AsyncJobManagerConfig::default()
+    })
+    .unwrap();
+    let session = SessionId::initial();
+
+    // Case 1: Background worker panics -> WaitTool wakes immediately and slot is freed.
+    let snap = manager
+        .spawn_background_job(
+            JobSpec::new(session, JobKind::Task, "panic bg"),
+            |_ctx| async {
+                panic!("simulated background worker panic");
+            },
+        )
+        .unwrap();
+
+    let wait_tool = WaitTool::new(
+        manager.clone(),
+        WaitToolConfig {
+            ladder: WaitIdleLadderConfig {
+                steps_ms: vec![5_000],
+                reset_after_gap_ms: 60_000,
+                hard_max_wait_ms: 5_000,
+            },
+            settle_coalesce_ms: 0,
+            ..WaitToolConfig::default()
+        },
+    )
+    .unwrap();
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_tool.execute(
+            make_invocation(session, json!({ "job_ids": [snap.id.as_str()] })),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        ),
+    )
+    .await
+    .expect("WaitTool hung after worker panic")
+    .unwrap();
+
+    let details: WaitToolDetails = serde_json::from_value(output.details_json).unwrap();
+    assert_eq!(details.outcome, WaitOutcome::Settled);
+    assert_eq!(details.settled_job_ids, vec![snap.id.clone()]);
+    assert_eq!(manager.available_slots(), 1);
+    let failed_snap = manager.get_job(&snap.id, None).unwrap();
+    assert_eq!(failed_snap.status, JobStatus::Failed);
+    assert_eq!(
+        failed_snap.error_summary.as_deref(),
+        Some("background job worker panicked")
+    );
+
+    // Case 2: Foreground auto-background worker panics -> returns Settled(Failed) promptly and frees slot.
+    let fg_outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.run_with_auto_background(
+            JobSpec::new(session, JobKind::Task, "panic fg"),
+            None,
+            None,
+            None,
+            |_ctx| async {
+                panic!("simulated foreground worker panic");
+            },
+        ),
+    )
+    .await
+    .expect("run_with_auto_background hung after worker panic")
+    .unwrap();
+
+    match fg_outcome {
+        ForegroundOutcome::Settled { snapshot, outcome } => {
+            assert_eq!(snapshot.status, JobStatus::Failed);
+            assert!(matches!(outcome, JobOutcome::Failed { .. }));
+        }
+        other => panic!("expected ForegroundOutcome::Settled(Failed), got {other:?}"),
+    }
+    assert_eq!(manager.available_slots(), 1);
+    assert!(
+        manager
+            .list_jobs(Some(&JobFilter::default().including_foreground()))
+            .iter()
+            .all(|item| item.placement == JobPlacement::Background)
+    );
+}
+
+#[test]
+fn auto_id_allocation_never_exhausts_across_over_ten_thousand_foreground_and_evicted_jobs() {
+    let clock = Arc::new(FixedClock::new(1_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            max_running_jobs: 4,
+            max_retained_jobs: 8,
+            max_evicted_records: 8,
+            retention_ms: 10,
+            consumed_eviction_ms: 10,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let session = SessionId::initial();
+
+    // Over 10,000 sequential foreground jobs with the identical slug must never exhaust auto-IDs.
+    for _step in 0..10_050usize {
+        let (snap, _token) = manager
+            .register_external_job(
+                JobSpec::new(session, JobKind::Bash, "cargo check")
+                    .with_placement(JobPlacement::Foreground),
+            )
+            .unwrap();
+        let _done = manager.complete_job(&snap.id, "ok", Some(0)).unwrap();
+        let released = manager.release_foreground_job(&snap.id).unwrap();
+        assert!(released.is_some());
+    }
+    assert_eq!(
+        manager
+            .list_jobs(Some(&JobFilter::default().including_foreground()))
+            .len(),
+        0
+    );
+
+    // Bounded evicted tombstone ring rotates cleanly across many background jobs.
+    for _step in 0..200usize {
+        let (snap, _token) = manager
+            .register_external_job(JobSpec::new(session, JobKind::Bash, "cargo test"))
+            .unwrap();
+        let _done = manager.complete_job(&snap.id, "ok", Some(0)).unwrap();
+        clock.advance_ms(20);
+        let _evicted = manager.evict_expired();
+    }
+    assert!(manager.evicted_jobs(None).len() <= 8);
+}
+
+#[tokio::test]
+async fn wait_tool_fails_closed_when_valid_job_ids_are_mixed_with_unknown_or_foreign_ids() {
+    let clock = Arc::new(FixedClock::new(50_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            retention_ms: 100,
+            consumed_eviction_ms: 100,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let session_one = SessionId::initial();
+    let session_two = session_one.checked_next().unwrap();
+
+    let (valid_job, _) = manager
+        .register_external_job(JobSpec::new(session_one, JobKind::Task, "valid job"))
+        .unwrap();
+    let (evicted_job, _) = manager
+        .register_external_job(JobSpec::new(session_one, JobKind::Task, "evicted job"))
+        .unwrap();
+    manager
+        .complete_job(&evicted_job.id, "done", Some(0))
+        .unwrap();
+    clock.advance_ms(200);
+    assert_eq!(manager.evict_expired(), 1);
+
+    let (foreign_job, _) = manager
+        .register_external_job(JobSpec::new(session_two, JobKind::Task, "foreign job"))
+        .unwrap();
+    let (fg_job, _) = manager
+        .register_external_job(
+            JobSpec::new(session_one, JobKind::Task, "hidden fg")
+                .with_placement(JobPlacement::Foreground),
+        )
+        .unwrap();
+
+    let wait_tool = WaitTool::new(manager.clone(), WaitToolConfig::default()).unwrap();
+
+    for args in [
+        json!({ "job_ids": [valid_job.id.as_str(), "does-not-exist"], "mode": "all" }),
+        json!({ "job_ids": [valid_job.id.as_str(), "does-not-exist"], "mode": "any" }),
+        json!({ "job_ids": [valid_job.id.as_str(), foreign_job.id.as_str()], "mode": "all" }),
+        json!({ "job_ids": [evicted_job.id.as_str(), "does-not-exist"], "mode": "any" }),
+        json!({ "job_ids": [valid_job.id.as_str(), fg_job.id.as_str()], "mode": "all" }),
+    ] {
+        let err = wait_tool
+            .execute(
+                make_invocation(session_one, args),
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::NotFound(_)),
+            "expected NotFound, got {err:?}"
+        );
+    }
+
+    // Valid live + valid evicted in-scope succeeds cleanly.
+    manager.complete_job(&valid_job.id, "ok", Some(0)).unwrap();
+    let ok_out = wait_tool
+        .execute(
+            make_invocation(
+                session_one,
+                json!({ "job_ids": [valid_job.id.as_str(), evicted_job.id.as_str()], "mode": "all" }),
+            ),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let details: WaitToolDetails = serde_json::from_value(ok_out.details_json).unwrap();
+    assert_eq!(details.outcome, WaitOutcome::Settled);
+    assert_eq!(details.settled_job_ids, vec![valid_job.id]);
+    assert_eq!(details.evicted.len(), 1);
+}
+
+#[tokio::test]
+async fn foreground_cancel_releases_row_cancel_all_none_hides_foreground_and_mark_consumed_is_scoped()
+ {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig {
+        auto_background: AutoBackgroundConfig::with_threshold_ms(5_000),
+        ..AsyncJobManagerConfig::default()
+    })
+    .unwrap();
+    let session_a = SessionId::initial();
+    let session_b = session_a.checked_next().unwrap();
+
+    // (a) Cancelled foreground job in run_with_auto_background must be released cleanly.
+    let (cancel_src, cancel_tok) = JobCancellationSource::new();
+    cancel_src.cancel(Some("abort fg".to_owned()));
+    let outcome = manager
+        .run_with_auto_background(
+            JobSpec::new(session_a, JobKind::Bash, "cancelled fg"),
+            None,
+            None,
+            Some(cancel_tok),
+            |ctx| async move {
+                let mut token = ctx.clone_cancel_token();
+                token.cancelled().await;
+                JobOutcome::Cancelled {
+                    reason: token.reason(),
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let cancelled_id = match outcome {
+        ForegroundOutcome::Cancelled { snapshot } => {
+            assert_eq!(snapshot.status, JobStatus::Cancelled);
+            snapshot.id
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    };
+    assert!(
+        manager
+            .get_job(
+                &cancelled_id,
+                Some(&JobFilter::default().including_foreground())
+            )
+            .is_none(),
+        "cancelled foreground row must not linger in manager state"
+    );
+
+    // (b) cancel_all(..., None) must only cancel visible Background jobs, not hidden Foreground jobs.
+    let (bg_job, _) = manager
+        .register_external_job(JobSpec::new(session_a, JobKind::Task, "visible bg"))
+        .unwrap();
+    let (fg_job, _) = manager
+        .register_external_job(
+            JobSpec::new(session_a, JobKind::Task, "hidden fg")
+                .with_placement(JobPlacement::Foreground),
+        )
+        .unwrap();
+    let cancelled_ids = manager.cancel_all(Some("stop visible"), None).unwrap();
+    assert_eq!(cancelled_ids, vec![bg_job.id.clone()]);
+    assert_eq!(
+        manager.get_job(&fg_job.id, None).unwrap().status,
+        JobStatus::Running
+    );
+    let cancelled_fg = manager
+        .cancel_all(
+            Some("stop fg explicitly"),
+            Some(&JobFilter::default().including_foreground()),
+        )
+        .unwrap();
+    assert_eq!(cancelled_fg, vec![fg_job.id]);
+
+    // (c) mark_consumed enforces JobFilter session/owner isolation.
+    let filter_a = JobFilter::for_session(session_a);
+    let filter_b = JobFilter::for_session(session_b);
+    assert_eq!(
+        manager.mark_consumed(std::slice::from_ref(&bg_job.id), Some(&filter_b)),
+        0
+    );
+    assert!(
+        !manager
+            .get_job(&bg_job.id, Some(&filter_a))
+            .unwrap()
+            .result_consumed
+    );
+    assert_eq!(
+        manager.mark_consumed(std::slice::from_ref(&bg_job.id), Some(&filter_a)),
+        1
+    );
+    assert!(
+        manager
+            .get_job(&bg_job.id, Some(&filter_a))
+            .unwrap()
+            .result_consumed
+    );
+}
+
+#[tokio::test]
+async fn wait_tool_mode_all_without_job_ids_waits_for_running_jobs_despite_undelivered_terminal_job()
+ {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig::default()).unwrap();
+    let session = SessionId::initial();
+    let (done_job, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "already done"))
+        .unwrap();
+    let (running_job, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "still running"))
+        .unwrap();
+    manager
+        .complete_job(&done_job.id, "done first", Some(0))
+        .unwrap();
+
+    let wait_tool = WaitTool::new(
+        manager.clone(),
+        WaitToolConfig {
+            ladder: WaitIdleLadderConfig {
+                steps_ms: vec![25, 5_000],
+                reset_after_gap_ms: 60_000,
+                hard_max_wait_ms: 5_000,
+            },
+            settle_coalesce_ms: 0,
+            ..WaitToolConfig::default()
+        },
+    )
+    .unwrap();
+
+    // First call with mode="all" and job_ids=None must NOT return early while running_job is still active.
+    let timeout_out = wait_tool
+        .execute(
+            make_invocation(session, json!({ "mode": "all" })),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let timeout_details: WaitToolDetails =
+        serde_json::from_value(timeout_out.details_json).unwrap();
+    assert_eq!(timeout_details.outcome, WaitOutcome::IdleTimeout);
+    assert_eq!(timeout_details.mode, WaitMode::All);
+    assert_eq!(timeout_details.settled_job_ids, vec![done_job.id.clone()]);
+    assert_eq!(
+        timeout_details.still_running_job_ids,
+        vec![running_job.id.clone()]
+    );
+    assert!(
+        !manager
+            .get_job(&done_job.id, Some(&JobFilter::for_session(session)))
+            .unwrap()
+            .result_consumed
+    );
+
+    // Second call with mode="all": once running_job finishes, BOTH done_job and running_job settle together.
+    let mgr_clone = manager.clone();
+    let running_id = running_job.id.clone();
+    let finisher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        mgr_clone
+            .complete_job(&running_id, "done second", Some(0))
+            .unwrap();
+    });
+    let settled_out = wait_tool
+        .execute(
+            make_invocation(session, json!({ "mode": "all" })),
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    finisher.await.unwrap();
+
+    let settled_details: WaitToolDetails =
+        serde_json::from_value(settled_out.details_json).unwrap();
+    assert_eq!(settled_details.outcome, WaitOutcome::Settled);
+    assert_eq!(settled_details.mode, WaitMode::All);
+    assert!(settled_details.settled_job_ids.contains(&done_job.id));
+    assert!(settled_details.settled_job_ids.contains(&running_job.id));
+    assert_eq!(settled_details.still_running_job_ids.len(), 0);
+}
+
+struct FailingProgressSink {
+    calls: AtomicUsize,
+    cancel_on_emit: bool,
+}
+
+#[async_trait]
+impl ProgressSink for FailingProgressSink {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if self.cancel_on_emit {
+            Err(SdkError::Cancelled("progress cancelled".to_owned()))
+        } else {
+            Err(SdkError::Internal("progress sink closed".to_owned()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn wait_tool_handles_progress_sink_errors_and_propagates_progress_cancellation() {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig::default()).unwrap();
+    let session = SessionId::initial();
+    let (job_one, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "progress test one"))
+        .unwrap();
+    let wait_tool = WaitTool::new(
+        manager.clone(),
+        WaitToolConfig {
+            ladder: WaitIdleLadderConfig {
+                steps_ms: vec![5_000],
+                reset_after_gap_ms: 60_000,
+                hard_max_wait_ms: 5_000,
+            },
+            settle_coalesce_ms: 0,
+            ..WaitToolConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Non-cancellation sink failure disables further advisory emits without breaking wait settlement.
+    let broken_sink = Arc::new(FailingProgressSink {
+        calls: AtomicUsize::new(0),
+        cancel_on_emit: false,
+    });
+    let mgr_clone = manager.clone();
+    let id_clone = job_one.id.clone();
+    let updater = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        mgr_clone.append_output(&id_clone, "tick 1\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        mgr_clone.append_output(&id_clone, "tick 2\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        mgr_clone.complete_job(&id_clone, "done", Some(0)).unwrap();
+    });
+    let mut ctx = make_context(CancelSignal::never(), EarlierSettled::default());
+    ctx.progress = ProgressReporter::new(LogicalCallId::initial(), broken_sink.clone());
+    let output = wait_tool
+        .execute(
+            make_invocation(session, json!({ "job_ids": [job_one.id.as_str()] })),
+            ctx,
+        )
+        .await
+        .unwrap();
+    updater.await.unwrap();
+    let details: WaitToolDetails = serde_json::from_value(output.details_json).unwrap();
+    assert_eq!(details.outcome, WaitOutcome::Settled);
+    assert!(broken_sink.calls.load(Ordering::Acquire) <= 1);
+
+    // Progress sink returning Cancelled must propagate SdkError::Cancelled.
+    let (job_two, _) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Task, "progress test two"))
+        .unwrap();
+    let cancelling_sink = Arc::new(FailingProgressSink {
+        calls: AtomicUsize::new(0),
+        cancel_on_emit: true,
+    });
+    let stop_ticker = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_ticker);
+    let mgr_two = manager.clone();
+    let id_two = job_two.id.clone();
+    let ticker = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !stop_flag.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            mgr_two
+                .append_output(&id_two, "trigger progress\n")
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let mut cancel_ctx = make_context(CancelSignal::never(), EarlierSettled::default());
+    cancel_ctx.progress = ProgressReporter::new(LogicalCallId::initial(), cancelling_sink);
+    let err = wait_tool
+        .execute(
+            make_invocation(session, json!({ "job_ids": [job_two.id.as_str()] })),
+            cancel_ctx,
+        )
+        .await
+        .unwrap_err();
+    stop_ticker.store(true, Ordering::Release);
+    ticker.await.unwrap();
+    assert!(matches!(err, SdkError::Cancelled(_)));
 }

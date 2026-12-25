@@ -47,6 +47,8 @@ pub const MAX_ALLOWED_ITERATIONS: u32 = 100_000;
 pub const MAX_SCHEDULE_PROMPT_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 bytes permitted in a schedule label (`CS-37`).
 pub const MAX_SCHEDULE_LABEL_BYTES: usize = 128;
+/// Maximum UTF-8 bytes permitted in a schedule expression display label (`CS-37`).
+pub const MAX_SCHEDULE_EXPRESSION_LABEL_BYTES: usize = 256;
 /// Maximum UTF-8 bytes permitted in a provider key (`CS-37`).
 pub const MAX_PROVIDER_KEY_BYTES: usize = 128;
 /// Maximum UTF-8 bytes permitted in a stored delivery error message (`CS-37`).

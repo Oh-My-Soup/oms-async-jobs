@@ -1,3 +1,6 @@
+//! Integration tests for Gregorian calendar arithmetic, RFC-3339 timestamps, and
+//! [`oms_async_jobs::CronExpression`] parsing and bounded next-fire evaluation.
+
 use oms_async_jobs::{
     CronExpression, MAX_CRON_EXPRESSION_LEN, UtcDateTime, days_in_month, format_unix_ms_rfc3339,
     is_leap_year, parse_rfc3339_utc_ms,

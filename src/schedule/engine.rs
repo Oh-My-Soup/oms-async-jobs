@@ -21,10 +21,10 @@ use crate::{
     jobs::JobCancellationToken,
     redaction::{SecretRedactor, truncate_utf8_bytes},
     schedule::{
-        CoalesceReport, CreateScheduleInput, MAX_SCHEDULE_ERROR_BYTES, MAX_SCHEDULE_LABEL_BYTES,
-        MAX_SCHEDULE_PROMPT_BYTES, MissedRunPolicy, ScheduleOrigin, ScheduleStatus,
-        ScheduledPromptRecord, TriggerKind, commands::build_scheduled_prompt_text,
-        store::ScheduleStore,
+        CoalesceReport, CreateScheduleInput, MAX_SCHEDULE_ERROR_BYTES,
+        MAX_SCHEDULE_EXPRESSION_LABEL_BYTES, MAX_SCHEDULE_LABEL_BYTES, MAX_SCHEDULE_PROMPT_BYTES,
+        MissedRunPolicy, ScheduleOrigin, ScheduleStatus, ScheduledPromptRecord, TriggerKind,
+        commands::build_scheduled_prompt_text, store::ScheduleStore,
     },
 };
 
@@ -235,16 +235,28 @@ impl Scheduler {
                 truncate_utf8_bytes(&scrubbed, MAX_SCHEDULE_LABEL_BYTES).0
             });
 
+        let trimmed_expression_label = input.expression_label.trim();
+        if trimmed_expression_label.len() > MAX_SCHEDULE_EXPRESSION_LABEL_BYTES {
+            return Err(AsyncJobsError::InvalidArgument(format!(
+                "schedule expression_label length {} exceeds max {MAX_SCHEDULE_EXPRESSION_LABEL_BYTES} bytes",
+                trimmed_expression_label.len()
+            )));
+        }
+
         let now = self.now_unix_ms();
         let next_fire_at_unix_ms = input.trigger.initial_fire_at_unix_ms(now)?;
         let id = match input.id {
             Some(explicit) => explicit,
             None => self.generate_schedule_id(input.origin, now)?,
         };
-        let expression_label = self
+        let scrubbed_expression_label = self
             .config
             .redactor
-            .sanitize_and_redact(input.expression_label.trim());
+            .sanitize_and_redact(trimmed_expression_label);
+        let (expression_label, _) = truncate_utf8_bytes(
+            &scrubbed_expression_label,
+            MAX_SCHEDULE_EXPRESSION_LABEL_BYTES,
+        );
 
         let record = ScheduledPromptRecord {
             id,
@@ -474,6 +486,7 @@ impl Scheduler {
 
         let mut report = PollDueReport::default();
         let mut busy_at_index: Option<usize> = None;
+        let mut first_storage_error: Option<AsyncJobsError> = None;
 
         for (index, item) in claimed.iter().enumerate() {
             report.extra_missed_slots_coalesced = report
@@ -491,12 +504,16 @@ impl Scheduler {
                 Err(error) => {
                     let scrubbed = self.config.redactor.sanitize_and_redact(&error.to_string());
                     let (bounded_err, _) = truncate_utf8_bytes(&scrubbed, MAX_SCHEDULE_ERROR_BYTES);
-                    let record_res = self.store.record_delivery_error(
+                    match self.store.record_delivery_error(
                         &item.claimed.id,
                         &bounded_err,
                         self.now_unix_ms(),
-                    );
-                    drop(record_res);
+                    ) {
+                        Ok(()) | Err(AsyncJobsError::NotFound(_)) => {}
+                        Err(storage_error) => {
+                            let _recorded = first_storage_error.get_or_insert(storage_error);
+                        }
+                    }
                     report.failed.push(item.claimed.id.clone());
                 }
             }
@@ -514,6 +531,9 @@ impl Scheduler {
         }
 
         self.bump_mutation();
+        if let Some(storage_error) = first_storage_error {
+            return Err(storage_error);
+        }
         Ok(report)
     }
 

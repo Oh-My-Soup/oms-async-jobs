@@ -13,7 +13,7 @@ use std::{
 use oms_contracts::SessionId;
 use oms_sdk::CancelSignal;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 pub use self::{
     auto_background::{
@@ -412,6 +412,7 @@ pub enum EvictionReason {
 pub struct JobCancellationSource {
     tx: Arc<watch::Sender<bool>>,
     reason: Arc<Mutex<Option<String>>>,
+    cancelled_notify: Arc<Notify>,
 }
 
 impl fmt::Debug for JobCancellationSource {
@@ -431,6 +432,7 @@ impl JobCancellationSource {
         let source = Self {
             tx: Arc::new(tx),
             reason: Arc::clone(&reason),
+            cancelled_notify: Arc::new(Notify::new()),
         };
         let token = JobCancellationToken { rx, reason };
         (source, token)
@@ -445,6 +447,7 @@ impl JobCancellationSource {
             }
         }
         let _previous = self.tx.send_replace(true);
+        self.cancelled_notify.notify_waiters();
     }
 
     /// Returns `true` if cancellation has been signalled.
@@ -502,14 +505,103 @@ impl JobCancellationToken {
     }
 
     /// Bridge cancellation from an [`oms_sdk::CancelSignal`] onto a [`JobCancellationSource`].
+    ///
+    /// The spawned bridge exits automatically once `signal` triggers, `target` is cancelled
+    /// elsewhere, or all [`JobCancellationToken`] receivers observing `target` are dropped so
+    /// completed jobs never leak background Tokio tasks.
     pub fn link_from_sdk_signal(mut signal: CancelSignal, target: JobCancellationSource) {
+        if target.is_cancelled() || target.tx.is_closed() {
+            return;
+        }
         if signal.is_cancelled() {
             target.cancel(Some("caller cancelled".to_owned()));
             return;
         }
-        drop(tokio::spawn(async move {
-            signal.cancelled().await;
-            target.cancel(Some("caller cancelled".to_owned()));
-        }));
+        let _bridge_handle = tokio::spawn(async move {
+            let cancelled_notify = target.cancelled_notify.notified();
+            tokio::pin!(cancelled_notify);
+            cancelled_notify.as_mut().enable();
+            if target.is_cancelled() || target.tx.is_closed() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => {
+                    target.cancel(Some("caller cancelled".to_owned()));
+                }
+                () = target.tx.closed() => {}
+                () = &mut cancelled_notify => {}
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod cancellation_link_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sdk_signal_link_exits_without_leaking_task_when_job_finishes_uncancelled() {
+        let (source, token) = JobCancellationSource::new();
+        let weak_tx = Arc::downgrade(&source.tx);
+        JobCancellationToken::link_from_sdk_signal(CancelSignal::never(), source);
+
+        // Dropping the last token simulates the job finishing without caller cancellation.
+        drop(token);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak_tx.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bridge task leaked strong reference to cancellation channel"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_signal_link_exits_when_target_cancelled_directly_even_while_token_held() {
+        let (source, _token) = JobCancellationSource::new();
+        let weak_tx = Arc::downgrade(&source.tx);
+        JobCancellationToken::link_from_sdk_signal(CancelSignal::never(), source.clone());
+
+        // Trigger cancellation on the source directly, then drop our copy of source while keeping token alive.
+        source.cancel(Some("done".to_owned()));
+        drop(source);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak_tx.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bridge task did not exit after direct target cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_signal_link_propagates_caller_cancellation_and_exits() {
+        let (cancel_tx, signal) = CancelSignal::channel();
+        let (source, mut token) = JobCancellationSource::new();
+        let weak_tx = Arc::downgrade(&source.tx);
+        JobCancellationToken::link_from_sdk_signal(signal, source);
+
+        let _prev = cancel_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("token did not observe caller cancellation");
+        assert!(token.is_cancelled());
+        assert_eq!(token.reason().as_deref(), Some("caller cancelled"));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while weak_tx.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bridge task did not exit after propagating cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

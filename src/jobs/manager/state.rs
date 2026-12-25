@@ -1,6 +1,6 @@
 //! Internal state structures and configuration for [`crate::jobs::AsyncJobManager`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use oms_contracts::SessionId;
 use tokio::sync::watch;
@@ -266,6 +266,15 @@ impl ManagedJobRecord {
                 self.id, self.status
             )));
         }
+        Ok(self.commit_settlement(outcome, now_unix_ms, redactor))
+    }
+
+    pub(super) fn commit_settlement(
+        &mut self,
+        outcome: JobOutcome,
+        now_unix_ms: u64,
+        redactor: &SecretRedactor,
+    ) -> JobSnapshot {
         self.queued = false;
         self.finished_at_unix_ms = Some(now_unix_ms);
         self.output.finish(now_unix_ms, redactor);
@@ -287,7 +296,7 @@ impl ManagedJobRecord {
             }
         }
         let _previous = self.settlement_tx.send_replace(Some(outcome));
-        Ok(self.snapshot(now_unix_ms))
+        self.snapshot(now_unix_ms)
     }
 
     pub(super) fn apply_cancel(
@@ -310,8 +319,8 @@ impl ManagedJobRecord {
 
 pub(super) struct ManagerState {
     pub(super) jobs: BTreeMap<JobId, ManagedJobRecord>,
-    pub(super) used_auto_ids: BTreeSet<String>,
     pub(super) evicted: VecDeque<EvictedJobRecord>,
+    pub(super) evicted_id_counts: BTreeMap<JobId, usize>,
     pub(super) cursors: TailCursorTracker,
     pub(super) next_generation: JobGeneration,
     pub(super) change_seq: u64,
@@ -325,25 +334,20 @@ impl ManagerState {
             .count()
     }
 
-    pub(super) fn allocate_auto_id(&mut self, base_slug: &str) -> Result<JobId, AsyncJobsError> {
+    pub(super) fn allocate_auto_id(&self, base_slug: &str) -> Result<JobId, AsyncJobsError> {
         let base = if base_slug.is_empty() {
             "job"
         } else {
             base_slug
         };
-        if !self.used_auto_ids.contains(base) && !self.jobs.contains_key(&JobId::new(base)?) {
-            self.used_auto_ids.insert(base.to_owned());
-            return JobId::new(base);
+        let base_id = JobId::new(base)?;
+        if !self.is_id_occupied(&base_id) {
+            return Ok(base_id);
         }
         for suffix in 2..=MAX_AUTO_ID_ATTEMPTS {
-            let candidate = format!("{base}-{suffix}");
-            if self.used_auto_ids.contains(&candidate) {
-                continue;
-            }
-            let job_id = JobId::new(candidate.clone())?;
-            if !self.jobs.contains_key(&job_id) {
-                self.used_auto_ids.insert(candidate);
-                return Ok(job_id);
+            let candidate = JobId::new(format!("{base}-{suffix}"))?;
+            if !self.is_id_occupied(&candidate) {
+                return Ok(candidate);
             }
         }
         Err(AsyncJobsError::CapacityExceeded(format!(
@@ -351,11 +355,19 @@ impl ManagerState {
         )))
     }
 
+    fn is_id_occupied(&self, job_id: &JobId) -> bool {
+        self.jobs.contains_key(job_id) || self.evicted_id_counts.contains_key(job_id)
+    }
+
     pub(super) fn record_evicted(&mut self, record: EvictedJobRecord, max_evicted: usize) {
         self.cursors.forget_job(&record.id, record.generation);
         while self.evicted.len() >= max_evicted {
-            let _dropped = self.evicted.pop_front();
+            if let Some(dropped) = self.evicted.pop_front() {
+                decrement_evicted_id_count(&mut self.evicted_id_counts, &dropped.id);
+            }
         }
+        let count = self.evicted_id_counts.entry(record.id.clone()).or_insert(0);
+        *count = count.saturating_add(1);
         self.evicted.push_back(record);
     }
 
@@ -427,5 +439,18 @@ impl ManagerState {
             }
         }
         false
+    }
+}
+
+fn decrement_evicted_id_count(counts: &mut BTreeMap<JobId, usize>, job_id: &JobId) {
+    let should_remove = match counts.get_mut(job_id) {
+        Some(count) => {
+            *count = count.saturating_sub(1);
+            *count == 0
+        }
+        None => false,
+    };
+    if should_remove {
+        counts.remove(job_id);
     }
 }

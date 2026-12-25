@@ -1,10 +1,12 @@
 //! Core cross-turn [`AsyncJobManager`] implementation (`P1-24`, `CS-36`, `CS-37`).
 
 mod context;
+mod query;
 mod state;
+mod worker;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -13,7 +15,6 @@ use std::{
 use oms_sdk::{Clock, SystemClock};
 use tokio::sync::watch;
 
-use self::state::{ManagedJobRecord, ManagerState};
 pub use self::{
     context::JobRunContext,
     state::{
@@ -23,22 +24,23 @@ pub use self::{
         MAX_JOB_ERROR_BYTES, MAX_JOB_INTENT_BYTES, MAX_JOB_LABEL_BYTES, MAX_JOB_RESULT_BYTES,
     },
 };
+use self::{
+    state::{ManagedJobRecord, ManagerState},
+    worker::spawn_worker_task,
+};
 use crate::{
     error::AsyncJobsError,
     ids::{JobGeneration, JobId, derive_bash_job_slug, derive_text_slug, sanitize_job_slug},
     jobs::{
-        CancelOutcome, EvictedJobRecord, ForegroundOutcome, JobCancellationSource,
-        JobCancellationToken, JobFilter, JobKind, JobOutcome, JobPlacement, JobSnapshot, JobSpec,
-        JobStatus,
+        CancelOutcome, ForegroundOutcome, JobCancellationSource, JobCancellationToken, JobFilter,
+        JobKind, JobOutcome, JobPlacement, JobSnapshot, JobSpec, JobStatus,
         auto_background::{
             SettlementRaceResult, race_job_settlement, resolve_auto_background_wait_ms,
         },
     },
     redaction::truncate_utf8_bytes,
-    ring_buffer::{
-        BoundedOutputRingBuffer, OutputBufferStats, OutputLine, OutputLinesPage, TailCursorTracker,
-    },
-    widgets::{JobLinesHudSnapshot, JobWidgetSnapshot, JobWidgetView, project_job_lines_hud},
+    ring_buffer::{BoundedOutputRingBuffer, TailCursorTracker},
+    widgets::JobWidgetView,
 };
 
 /// Cross-turn async job manager (`P1-24`).
@@ -93,8 +95,8 @@ impl AsyncJobManager {
                 clock,
                 state: Mutex::new(ManagerState {
                     jobs: BTreeMap::new(),
-                    used_auto_ids: BTreeSet::new(),
                     evicted: VecDeque::new(),
+                    evicted_id_counts: BTreeMap::new(),
                     cursors: TailCursorTracker::new(),
                     next_generation: JobGeneration::initial(),
                     change_seq: 0,
@@ -149,7 +151,13 @@ impl AsyncJobManager {
     {
         spec.placement = JobPlacement::Background;
         let (snapshot, cancel_token, _settlement_rx) = self.register_internal(spec)?;
-        self.spawn_worker(snapshot.id.clone(), snapshot.generation, cancel_token, work);
+        spawn_worker_task(
+            self.clone(),
+            snapshot.id.clone(),
+            snapshot.generation,
+            cancel_token,
+            work,
+        );
         Ok(snapshot)
     }
 
@@ -181,12 +189,8 @@ impl AsyncJobManager {
 
         let (initial_snapshot, cancel_token, mut settlement_rx) = self.register_internal(spec)?;
         let job_id = initial_snapshot.id.clone();
-        self.spawn_worker(
-            job_id.clone(),
-            initial_snapshot.generation,
-            cancel_token,
-            work,
-        );
+        let generation = initial_snapshot.generation;
+        spawn_worker_task(self.clone(), job_id.clone(), generation, cancel_token, work);
 
         let settlement_wait = async {
             if let Some(existing) = settlement_rx.borrow().clone() {
@@ -206,7 +210,7 @@ impl AsyncJobManager {
         match race_job_settlement(settlement_wait, Some(wait_ms), external_cancel).await {
             SettlementRaceResult::Settled(outcome) => {
                 let snapshot = self
-                    .release_foreground_job(&job_id)?
+                    .release_foreground_job_for_generation(&job_id, generation)
                     .unwrap_or(initial_snapshot);
                 Ok(ForegroundOutcome::Settled { snapshot, outcome })
             }
@@ -218,17 +222,21 @@ impl AsyncJobManager {
                 })
             }
             SettlementRaceResult::ThresholdElapsed => {
-                let promoted = self.promote_to_background(&job_id, true)?;
+                let promoted =
+                    self.promote_to_background_for_generation(&job_id, generation, true)?;
                 Ok(ForegroundOutcome::Backgrounded {
                     snapshot: promoted,
                     foreground_window_spent: true,
                 })
             }
             SettlementRaceResult::Cancelled => {
-                let _outcome =
-                    self.cancel_job(&job_id, Some("cancelled during foreground wait"), None)?;
+                let _outcome = self.cancel_job_for_generation(
+                    &job_id,
+                    generation,
+                    Some("cancelled during foreground wait"),
+                );
                 let snapshot = self
-                    .get_job(&job_id, Some(&JobFilter::default().including_foreground()))
+                    .release_foreground_job_for_generation(&job_id, generation)
                     .unwrap_or(initial_snapshot);
                 Ok(ForegroundOutcome::Cancelled { snapshot })
             }
@@ -241,12 +249,31 @@ impl AsyncJobManager {
         job_id: &JobId,
         foreground_window_spent: bool,
     ) -> Result<JobSnapshot, AsyncJobsError> {
+        self.promote_to_background_internal(job_id, None, foreground_window_spent)
+    }
+
+    fn promote_to_background_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+        foreground_window_spent: bool,
+    ) -> Result<JobSnapshot, AsyncJobsError> {
+        self.promote_to_background_internal(job_id, Some(generation), foreground_window_spent)
+    }
+
+    fn promote_to_background_internal(
+        &self,
+        job_id: &JobId,
+        expected_generation: Option<JobGeneration>,
+        foreground_window_spent: bool,
+    ) -> Result<JobSnapshot, AsyncJobsError> {
         let now = self.now_unix_ms();
         let mut state = self.lock_state();
         let record = state
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
+        ensure_matching_generation(record, expected_generation)?;
         record.placement = JobPlacement::Background;
         if foreground_window_spent {
             record.foreground_window_spent = true;
@@ -261,32 +288,75 @@ impl AsyncJobManager {
         &self,
         job_id: &JobId,
     ) -> Result<Option<JobSnapshot>, AsyncJobsError> {
+        Ok(self.release_foreground_job_internal(job_id, None))
+    }
+
+    fn release_foreground_job_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+    ) -> Option<JobSnapshot> {
+        self.release_foreground_job_internal(job_id, Some(generation))
+    }
+
+    fn release_foreground_job_internal(
+        &self,
+        job_id: &JobId,
+        expected_generation: Option<JobGeneration>,
+    ) -> Option<JobSnapshot> {
         let now = self.now_unix_ms();
         let mut state = self.lock_state();
-        let should_remove = state
-            .jobs
-            .get(job_id)
-            .is_some_and(|record| record.placement == JobPlacement::Foreground);
-        if !should_remove {
-            return Ok(state.jobs.get(job_id).map(|record| record.snapshot(now)));
+        let existing = state.jobs.get(job_id)?;
+        if let Some(expected) = expected_generation {
+            if existing.generation != expected {
+                return None;
+            }
+        }
+        if existing.placement != JobPlacement::Foreground {
+            return Some(existing.snapshot(now));
         }
         if let Some(record) = state.jobs.remove(job_id) {
             let snap = record.snapshot(now);
             state.cursors.forget_job(&record.id, record.generation);
             self.bump_change_locked(&mut state);
-            return Ok(Some(snap));
+            return Some(snap);
         }
-        Ok(None)
+        None
     }
 
     /// Transition a queued running job into active execution (enforcing `max_running_jobs`).
     pub fn mark_job_running(&self, job_id: &JobId) -> Result<(), AsyncJobsError> {
+        self.mark_job_running_internal(job_id, None)
+    }
+
+    pub(super) fn mark_job_running_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+    ) -> Result<(), AsyncJobsError> {
+        self.mark_job_running_internal(job_id, Some(generation))
+    }
+
+    fn mark_job_running_internal(
+        &self,
+        job_id: &JobId,
+        expected_generation: Option<JobGeneration>,
+    ) -> Result<(), AsyncJobsError> {
         let mut state = self.lock_state();
-        let is_queued = state
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?
-            .queued;
+        let is_queued = {
+            let record = state
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
+            ensure_matching_generation(record, expected_generation)?;
+            if record.status != JobStatus::Running {
+                return Err(AsyncJobsError::InvalidTransition(format!(
+                    "cannot mark `{job_id}` running from terminal state `{}`",
+                    record.status
+                )));
+            }
+            record.queued
+        };
         if !is_queued {
             return Ok(());
         }
@@ -300,12 +370,6 @@ impl AsyncJobManager {
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
-        if record.status != JobStatus::Running {
-            return Err(AsyncJobsError::InvalidTransition(format!(
-                "cannot mark `{job_id}` running from terminal state `{}`",
-                record.status
-            )));
-        }
         record.queued = false;
         self.bump_change_locked(&mut state);
         Ok(())
@@ -313,12 +377,31 @@ impl AsyncJobManager {
 
     /// Append a UTF-8 output chunk to `job_id`'s bounded ring buffer.
     pub fn append_output(&self, job_id: &JobId, chunk: &str) -> Result<(), AsyncJobsError> {
+        self.append_output_internal(job_id, None, chunk)
+    }
+
+    pub(super) fn append_output_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+        chunk: &str,
+    ) -> Result<(), AsyncJobsError> {
+        self.append_output_internal(job_id, Some(generation), chunk)
+    }
+
+    fn append_output_internal(
+        &self,
+        job_id: &JobId,
+        expected_generation: Option<JobGeneration>,
+        chunk: &str,
+    ) -> Result<(), AsyncJobsError> {
         let now = self.now_unix_ms();
         let mut state = self.lock_state();
         let record = state
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
+        ensure_matching_generation(record, expected_generation)?;
         if record.status.is_terminal() {
             return Err(AsyncJobsError::InvalidTransition(format!(
                 "cannot append output to terminal job `{job_id}` (`{}`)",
@@ -338,12 +421,37 @@ impl AsyncJobManager {
         job_id: &JobId,
         view: JobWidgetView,
     ) -> Result<(), AsyncJobsError> {
+        self.update_widget_view_internal(job_id, None, view)
+    }
+
+    pub(super) fn update_widget_view_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+        view: JobWidgetView,
+    ) -> Result<(), AsyncJobsError> {
+        self.update_widget_view_internal(job_id, Some(generation), view)
+    }
+
+    fn update_widget_view_internal(
+        &self,
+        job_id: &JobId,
+        expected_generation: Option<JobGeneration>,
+        view: JobWidgetView,
+    ) -> Result<(), AsyncJobsError> {
         let sanitized = view.sanitize_and_bound(&self.inner.config.redactor);
         let mut state = self.lock_state();
         let record = state
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
+        ensure_matching_generation(record, expected_generation)?;
+        if record.status.is_terminal() {
+            return Err(AsyncJobsError::InvalidTransition(format!(
+                "cannot update widget on terminal job `{job_id}` (`{}`)",
+                record.status
+            )));
+        }
         record.widget = Some(sanitized);
         self.bump_change_locked(&mut state);
         Ok(())
@@ -453,6 +561,10 @@ impl AsyncJobManager {
     }
 
     /// Cancel every running job matching `filter`; returns the IDs of jobs actually cancelled.
+    ///
+    /// When `filter` is `None`, matches only visible `Background` jobs (consistent with
+    /// [`Self::list_jobs`]); pass `Some(&JobFilter::default().including_foreground())` to also
+    /// cancel foreground jobs.
     pub fn cancel_all(
         &self,
         reason: Option<&str>,
@@ -465,7 +577,7 @@ impl AsyncJobManager {
                 .values()
                 .filter(|record| {
                     record.status == JobStatus::Running
-                        && record_matches_optional_filter(record, filter)
+                        && record_visible_for_listing(record, filter)
                 })
                 .map(|record| record.id.clone())
                 .collect()
@@ -479,255 +591,32 @@ impl AsyncJobManager {
         Ok(cancelled)
     }
 
-    /// Look up a single job snapshot, optionally scoped by `filter`.
-    pub fn get_job(&self, job_id: &JobId, filter: Option<&JobFilter>) -> Option<JobSnapshot> {
+    fn cancel_job_for_generation(
+        &self,
+        job_id: &JobId,
+        generation: JobGeneration,
+        reason: Option<&str>,
+    ) -> CancelOutcome {
         let now = self.now_unix_ms();
-        let state = self.lock_state();
-        let record = state.jobs.get(job_id)?;
-        if !record_matches_optional_filter(record, filter) {
-            return None;
-        }
-        Some(record.snapshot(now))
-    }
-
-    /// List all jobs matching `filter` (running jobs oldest-first, then terminal jobs newest-first).
-    pub fn list_jobs(&self, filter: Option<&JobFilter>) -> Vec<JobSnapshot> {
-        let now = self.now_unix_ms();
-        let state = self.lock_state();
-        let mut snapshots: Vec<JobSnapshot> = state
-            .jobs
-            .values()
-            .filter(|record| record_visible_for_listing(record, filter))
-            .map(|record| record.snapshot(now))
-            .collect();
-        snapshots.sort_by(|left, right| {
-            let left_running = left.status == JobStatus::Running;
-            let right_running = right.status == JobStatus::Running;
-            right_running.cmp(&left_running).then_with(|| {
-                if left_running {
-                    left.started_at_unix_ms.cmp(&right.started_at_unix_ms)
-                } else {
-                    right
-                        .finished_at_unix_ms
-                        .unwrap_or(right.started_at_unix_ms)
-                        .cmp(&left.finished_at_unix_ms.unwrap_or(left.started_at_unix_ms))
-                }
-            })
+        let redacted_reason = reason.map(|text| {
+            let cleaned = self.inner.config.redactor.sanitize_and_redact(text);
+            truncate_utf8_bytes(&cleaned, MAX_JOB_ERROR_BYTES).0
         });
-        snapshots
-    }
-
-    /// List running background jobs matching `filter` in oldest-first order.
-    pub fn running_jobs(&self, filter: Option<&JobFilter>) -> Vec<JobSnapshot> {
-        self.list_jobs(filter)
-            .into_iter()
-            .filter(|snap| snap.status == JobStatus::Running)
-            .collect()
-    }
-
-    /// List terminal jobs whose results have not yet been marked consumed.
-    pub fn undelivered_terminal_jobs(&self, filter: Option<&JobFilter>) -> Vec<JobSnapshot> {
-        self.list_jobs(filter)
-            .into_iter()
-            .filter(|snap| snap.status.is_terminal() && !snap.result_consumed)
-            .collect()
-    }
-
-    /// Mark terminal job results as consumed (by a `wait` snapshot or async delivery).
-    pub fn mark_consumed(&self, job_ids: &[JobId]) -> usize {
-        let now = self.now_unix_ms();
         let mut state = self.lock_state();
-        let mut count = 0usize;
-        for job_id in job_ids {
-            if let Some(record) = state.jobs.get_mut(job_id) {
-                if record.status.is_terminal() && record.consumed_at_unix_ms.is_none() {
-                    record.consumed_at_unix_ms = Some(now);
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-        if count > 0 {
-            self.bump_change_locked(&mut state);
-        }
-        count
-    }
-
-    /// Read paginated or tailed output lines from `job_id`'s bounded ring buffer.
-    pub fn read_output_lines(
-        &self,
-        job_id: &JobId,
-        from_line: u64,
-        max_lines: usize,
-        newest: bool,
-        filter: Option<&JobFilter>,
-    ) -> Result<OutputLinesPage, AsyncJobsError> {
-        let state = self.lock_state();
-        let record = state
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
-        if !record_matches_optional_filter(record, filter) {
-            return Err(AsyncJobsError::NotFound(format!(
-                "job `{job_id}` not found"
-            )));
-        }
-        Ok(record.output.read_lines(from_line, max_lines, newest))
-    }
-
-    /// Read output buffer statistics for `job_id`.
-    pub fn output_stats(
-        &self,
-        job_id: &JobId,
-        filter: Option<&JobFilter>,
-    ) -> Result<OutputBufferStats, AsyncJobsError> {
-        let state = self.lock_state();
-        let record = state
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| AsyncJobsError::NotFound(format!("job `{job_id}` not found")))?;
-        if !record_matches_optional_filter(record, filter) {
-            return Err(AsyncJobsError::NotFound(format!(
-                "job `{job_id}` not found"
-            )));
-        }
-        Ok(record.output.stats())
-    }
-
-    /// Build a [`JobWidgetSnapshot`] for a single job.
-    pub fn job_widget_snapshot(
-        &self,
-        job_id: &JobId,
-        filter: Option<&JobFilter>,
-    ) -> Option<JobWidgetSnapshot> {
-        let now = self.now_unix_ms();
-        let state = self.lock_state();
-        let record = state.jobs.get(job_id)?;
-        if !record_matches_optional_filter(record, filter) {
-            return None;
-        }
-        Some(record.widget_snapshot(now, &self.inner.config.redactor))
-    }
-
-    /// Build [`JobWidgetSnapshot`] rows for every job matching `filter`.
-    pub fn job_widget_snapshots(&self, filter: Option<&JobFilter>) -> Vec<JobWidgetSnapshot> {
-        let now = self.now_unix_ms();
-        let state = self.lock_state();
-        state
-            .jobs
-            .values()
-            .filter(|record| record_visible_for_listing(record, filter))
-            .map(|record| record.widget_snapshot(now, &self.inner.config.redactor))
-            .collect()
-    }
-
-    /// Build a TUI `JobLines` HUD snapshot for running jobs matching `filter`.
-    pub fn job_lines_hud_snapshot(
-        &self,
-        filter: Option<&JobFilter>,
-        max_shown: usize,
-    ) -> JobLinesHudSnapshot {
-        let snapshots = self.job_widget_snapshots(filter);
-        project_job_lines_hud(&snapshots, max_shown)
-    }
-
-    /// Evict expired terminal jobs according to `retention_ms` and `consumed_eviction_ms`.
-    pub fn evict_expired(&self) -> usize {
-        let now = self.now_unix_ms();
-        let mut state = self.lock_state();
-        let removed_count = state.evict_expired_jobs(
-            now,
-            self.inner.config.retention_ms,
-            self.inner.config.consumed_eviction_ms,
-            self.inner.config.max_evicted_records,
-        );
-        if removed_count > 0 {
-            self.bump_change_locked(&mut state);
-        }
-        removed_count
-    }
-
-    /// Look up an evicted job tombstone, optionally scoped by `filter`.
-    pub fn get_evicted_job(
-        &self,
-        job_id: &JobId,
-        filter: Option<&JobFilter>,
-    ) -> Option<EvictedJobRecord> {
-        let state = self.lock_state();
-        state
-            .evicted
-            .iter()
-            .rev()
-            .find(|record| {
-                record.id == *job_id
-                    && filter.is_none_or(|scope| {
-                        scope.matches(
-                            record.session_id,
-                            record.owner_id.as_ref(),
-                            JobPlacement::Background,
-                        )
-                    })
-            })
-            .cloned()
-    }
-
-    /// List recently evicted jobs matching `filter`, most recently evicted first.
-    pub fn evicted_jobs(&self, filter: Option<&JobFilter>) -> Vec<EvictedJobRecord> {
-        let state = self.lock_state();
-        state
-            .evicted
-            .iter()
-            .rev()
-            .filter(|record| {
-                filter.is_none_or(|scope| {
-                    scope.matches(
-                        record.session_id,
-                        record.owner_id.as_ref(),
-                        JobPlacement::Background,
-                    )
-                })
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Consume the one-time long-first-wait credit from any watched jobs that already spent their
-    /// foreground auto-background window.
-    pub(crate) fn take_foreground_window_credit(&self, job_ids: &[JobId]) -> bool {
-        let mut state = self.lock_state();
-        let mut took = false;
-        for job_id in job_ids {
-            if let Some(record) = state.jobs.get_mut(job_id) {
-                if record.foreground_window_spent {
-                    record.foreground_window_spent = false;
-                    took = true;
-                }
-            }
-        }
-        took
-    }
-
-    /// Collect unseen output tail lines for `job_id` for `reader_id` and advance the reader cursor.
-    pub(crate) fn collect_incremental_tail(
-        &self,
-        reader_id: &str,
-        job_id: &JobId,
-        max_lines: usize,
-    ) -> Option<(JobGeneration, Vec<OutputLine>, OutputBufferStats)> {
-        let mut state = self.lock_state();
-        let (generation, page) = {
-            let record = state.jobs.get(job_id)?;
-            let generation = record.generation;
-            let consumed = state.cursors.consumed(reader_id, job_id, generation);
-            let next_line = consumed.saturating_add(1);
-            let page = record.output.read_lines(next_line, max_lines, true);
-            (generation, page)
+        let Some(record) = state.jobs.get_mut(job_id) else {
+            return CancelOutcome::NotFound;
         };
-        if let Some(last) = page.lines.last() {
-            state
-                .cursors
-                .advance(reader_id, job_id.clone(), generation, last.line_number);
+        if record.generation != generation {
+            return CancelOutcome::NotFound;
         }
-        Some((generation, page.lines, page.stats))
+        if record.status.is_terminal() {
+            return CancelOutcome::AlreadyTerminal {
+                status: record.status,
+            };
+        }
+        record.apply_cancel(redacted_reason, now, &self.inner.config.redactor);
+        self.bump_change_locked(&mut state);
+        CancelOutcome::Cancelled
     }
 
     fn register_internal(
@@ -785,7 +674,6 @@ impl AsyncJobManager {
                     "job `{explicit_id}` already exists"
                 )));
             }
-            state.used_auto_ids.insert(explicit_id.as_str().to_owned());
             explicit_id
         } else {
             let base_slug = spec
@@ -844,52 +732,23 @@ impl AsyncJobManager {
         Ok((snapshot, cancel_token, settlement_rx))
     }
 
-    fn spawn_worker<F, Fut>(
+    pub(super) fn try_settle_for_generation(
         &self,
-        job_id: JobId,
+        job_id: &JobId,
         generation: JobGeneration,
-        cancel_token: JobCancellationToken,
-        work: F,
-    ) where
-        F: FnOnce(JobRunContext) -> Fut + Send + 'static,
-        Fut: Future<Output = JobOutcome> + Send + 'static,
-    {
-        let manager = self.clone();
-        let ctx = JobRunContext {
-            manager: self.clone(),
-            job_id: job_id.clone(),
-            generation,
-            cancel_token,
+        outcome: JobOutcome,
+    ) -> bool {
+        let now = self.now_unix_ms();
+        let mut state = self.lock_state();
+        let Some(record) = state.jobs.get_mut(job_id) else {
+            return false;
         };
-        drop(tokio::spawn(async move {
-            let outcome = work(ctx).await;
-            let sanitized_outcome = match outcome {
-                JobOutcome::Completed { summary, exit_code } => {
-                    let cleaned = manager.inner.config.redactor.sanitize_and_redact(&summary);
-                    let (bounded, _) = truncate_utf8_bytes(&cleaned, MAX_JOB_RESULT_BYTES);
-                    JobOutcome::Completed {
-                        summary: bounded,
-                        exit_code,
-                    }
-                }
-                JobOutcome::Failed { error, exit_code } => {
-                    let cleaned = manager.inner.config.redactor.sanitize_and_redact(&error);
-                    let (bounded, _) = truncate_utf8_bytes(&cleaned, MAX_JOB_ERROR_BYTES);
-                    JobOutcome::Failed {
-                        error: bounded,
-                        exit_code,
-                    }
-                }
-                JobOutcome::Cancelled { reason } => JobOutcome::Cancelled {
-                    reason: reason.map(|text| {
-                        let cleaned = manager.inner.config.redactor.sanitize_and_redact(&text);
-                        truncate_utf8_bytes(&cleaned, MAX_JOB_ERROR_BYTES).0
-                    }),
-                },
-            };
-            let settled = manager.settle_job(&job_id, sanitized_outcome);
-            drop(settled);
-        }));
+        if record.generation != generation || record.status.is_terminal() {
+            return false;
+        }
+        let _snapshot = record.commit_settlement(outcome, now, &self.inner.config.redactor);
+        self.bump_change_locked(&mut state);
+        true
     }
 
     fn settle_job(
@@ -919,6 +778,21 @@ impl AsyncJobManager {
         state.change_seq = state.change_seq.saturating_add(1);
         let _previous = self.inner.changes_tx.send_replace(state.change_seq);
     }
+}
+
+fn ensure_matching_generation(
+    record: &ManagedJobRecord,
+    expected_generation: Option<JobGeneration>,
+) -> Result<(), AsyncJobsError> {
+    if let Some(expected) = expected_generation {
+        if record.generation != expected {
+            return Err(AsyncJobsError::InvalidTransition(format!(
+                "stale generation {expected} for job `{}` (current generation is {})",
+                record.id, record.generation
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn record_matches_optional_filter(record: &ManagedJobRecord, filter: Option<&JobFilter>) -> bool {

@@ -57,16 +57,19 @@ impl JobRunContext {
 
     /// Mark a previously queued job as actively running (consuming an active slot).
     pub fn mark_running(&self) -> Result<(), AsyncJobsError> {
-        self.manager.mark_job_running(&self.job_id)
+        self.manager
+            .mark_job_running_for_generation(&self.job_id, self.generation)
     }
 
     /// Append a UTF-8 output chunk to this job's bounded ring buffer.
     pub fn append_output(&self, chunk: &str) -> Result<(), AsyncJobsError> {
-        self.manager.append_output(&self.job_id, chunk)
+        self.manager
+            .append_output_for_generation(&self.job_id, self.generation, chunk)
     }
 
     /// Update this job's live [`JobWidgetView`].
     pub fn set_widget_view(&self, view: JobWidgetView) -> Result<(), AsyncJobsError> {
-        self.manager.update_widget_view(&self.job_id, view)
+        self.manager
+            .update_widget_view_for_generation(&self.job_id, self.generation, view)
     }
 }

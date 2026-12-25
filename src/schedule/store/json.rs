@@ -6,6 +6,7 @@
 //! refusal, atomic rename, and parent directory fsync). Holds zero open OS file handles at rest.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
@@ -20,7 +21,8 @@ use crate::{
     error::AsyncJobsError,
     ids::ScheduleId,
     schedule::{
-        ClaimedSchedule, CoalesceReport, MissedRunPolicy, ScheduleStatus, ScheduledPromptRecord,
+        ClaimedSchedule, CoalesceReport, MAX_SCHEDULE_EXPRESSION_LABEL_BYTES,
+        MAX_SCHEDULE_PROMPT_BYTES, MissedRunPolicy, ScheduleStatus, ScheduledPromptRecord,
         store::{
             MAX_SCHEDULE_STORE_BYTES, MAX_STORED_SCHEDULES, ScheduleStore,
             compute_claimed_transition, compute_coalesce_update, sort_session_records,
@@ -152,7 +154,36 @@ impl JsonScheduleStore {
                 "schedule JSON exceeds max record count {MAX_STORED_SCHEDULES}"
             )));
         }
+        let mut seen_ids = BTreeSet::new();
         for record in &parsed.schedules {
+            if record.session_id.as_u64() == 0 {
+                return Err(AsyncJobsError::Storage(format!(
+                    "corrupt zero session_id for schedule `{}` in `{}`",
+                    record.id,
+                    self.file_path.display()
+                )));
+            }
+            if !seen_ids.insert(&record.id) {
+                return Err(AsyncJobsError::Storage(format!(
+                    "duplicate schedule id `{}` in `{}`",
+                    record.id,
+                    self.file_path.display()
+                )));
+            }
+            if record.prompt.len() > MAX_SCHEDULE_PROMPT_BYTES {
+                return Err(AsyncJobsError::Storage(format!(
+                    "corrupt oversized prompt for schedule `{}` in `{}`",
+                    record.id,
+                    self.file_path.display()
+                )));
+            }
+            if record.expression_label.len() > MAX_SCHEDULE_EXPRESSION_LABEL_BYTES {
+                return Err(AsyncJobsError::Storage(format!(
+                    "corrupt oversized expression_label for schedule `{}` in `{}`",
+                    record.id,
+                    self.file_path.display()
+                )));
+            }
             record.trigger.validate()?;
         }
         Ok(parsed.schedules)
@@ -219,6 +250,11 @@ impl ScheduleStore for JsonScheduleStore {
     }
 
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
+        if record.session_id.as_u64() == 0 {
+            return Err(AsyncJobsError::InvalidArgument(
+                "schedule session_id must be non-zero".to_owned(),
+            ));
+        }
         let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut records = self.read_records_locked()?;
         if records.len() >= MAX_STORED_SCHEDULES {

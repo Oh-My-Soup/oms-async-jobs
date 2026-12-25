@@ -38,6 +38,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY_PAUSE: Duration = Duration::from_millis(5);
 const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 
+// Process-wide mutex (`CS-21`): serializes initial private (`0600`) database file creation and
+// symlink/sidecar verification across distinct `SqliteScheduleStore::open` calls targeting the
+// same path in this process. Store creation is rare, and a single global lock avoids maintaining
+// an unbounded per-path lock registry (`CS-37`).
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Durable private (`0600`) SQLite WAL store for scheduled prompts and heartbeats.
@@ -59,22 +63,19 @@ impl SqliteScheduleStore {
     /// Open or create a private `0600` SQLite WAL schedule store at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AsyncJobsError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                private::create_dir_all(parent).map_err(|error| {
-                    AsyncJobsError::Storage(format!(
-                        "failed to create schedule sqlite directory `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-                private::check_owner_only(parent).map_err(|error| {
-                    AsyncJobsError::Storage(format!(
-                        "untrusted schedule sqlite directory `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
+        let parent_dir = resolve_sqlite_parent_dir(path);
+        private::create_dir_all(parent_dir).map_err(|error| {
+            AsyncJobsError::Storage(format!(
+                "failed to create schedule sqlite directory `{}`: {error}",
+                parent_dir.display()
+            ))
+        })?;
+        private::check_owner_only(parent_dir).map_err(|error| {
+            AsyncJobsError::Storage(format!(
+                "untrusted schedule sqlite directory `{}`: {error}",
+                parent_dir.display()
+            ))
+        })?;
         prepare_private_sqlite_file(path)?;
 
         let conn = Connection::open_with_flags(
@@ -784,6 +785,30 @@ fn i64_to_u64(value: i64, field: &str) -> Result<u64, AsyncJobsError> {
     })
 }
 
+fn resolve_sqlite_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn sqlite_err<E: fmt::Display>(error: E) -> AsyncJobsError {
     AsyncJobsError::Storage(format!("schedule sqlite error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_relative_sqlite_filename_resolves_parent_to_current_directory() {
+        assert_eq!(
+            resolve_sqlite_parent_dir(Path::new("schedules.sqlite3")),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_sqlite_parent_dir(Path::new("nested/schedules.sqlite3")),
+            Path::new("nested")
+        );
+    }
 }

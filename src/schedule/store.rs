@@ -258,6 +258,11 @@ impl ScheduleStore for InMemoryScheduleStore {
     }
 
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
+        if record.session_id.as_u64() == 0 {
+            return Err(AsyncJobsError::InvalidArgument(
+                "schedule session_id must be non-zero".to_owned(),
+            ));
+        }
         let mut records = self.lock_records();
         if records.len() >= MAX_STORED_SCHEDULES {
             return Err(AsyncJobsError::CapacityExceeded(format!(
