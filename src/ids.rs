@@ -1,4 +1,4 @@
-//! Typed identifiers and deterministic job slug derivation (`CS-27`, `CS-36`, `CS-82`).
+//! Typed identifiers and deterministic job slug derivation (`CS-27`, `CS-34`, `CS-36`).
 
 use std::fmt;
 

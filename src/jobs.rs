@@ -1,5 +1,5 @@
 //! Cross-turn async job lifecycle types, cancellation tokens, auto-backgrounding, and `/jobs`
-//! inspection/control commands (`P1-24`).
+//! inspection/control commands.
 
 pub mod auto_background;
 pub mod command;

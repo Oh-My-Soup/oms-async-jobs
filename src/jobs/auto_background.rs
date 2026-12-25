@@ -1,4 +1,4 @@
-//! Auto-backgrounding threshold calculation and foreground settlement racing (`P1-24`).
+//! Auto-backgrounding threshold calculation and foreground settlement racing.
 
 use std::{future::Future, time::Duration};
 

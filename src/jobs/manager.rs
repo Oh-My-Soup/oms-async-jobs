@@ -1,4 +1,4 @@
-//! Core cross-turn [`AsyncJobManager`] implementation (`P1-24`, `CS-36`, `CS-37`).
+//! Core cross-turn [`AsyncJobManager`] implementation (`CS-36`, `CS-37`).
 
 mod context;
 mod query;
@@ -43,7 +43,7 @@ use crate::{
     widgets::JobWidgetView,
 };
 
-/// Cross-turn async job manager (`P1-24`).
+/// Cross-turn async job manager.
 ///
 /// Thread-safe and cheaply cloneable (`Arc`-backed). Manages bounded job execution, automatic
 /// foreground-to-background promotion, bounded UTF-8 output ring buffers, cooperative cancellation
@@ -190,6 +190,12 @@ impl AsyncJobManager {
         let (initial_snapshot, cancel_token, mut settlement_rx) = self.register_internal(spec)?;
         let job_id = initial_snapshot.id.clone();
         let generation = initial_snapshot.generation;
+        let mut foreground_guard = ForegroundWaitGuard {
+            manager: self.clone(),
+            job_id: job_id.clone(),
+            generation,
+            armed: wait_ms > 0,
+        };
         spawn_worker_task(self.clone(), job_id.clone(), generation, cancel_token, work);
 
         let settlement_wait = async {
@@ -220,9 +226,11 @@ impl AsyncJobManager {
                 let snapshot = self
                     .release_foreground_job_for_generation(&job_id, generation)
                     .unwrap_or(settled_snapshot);
+                foreground_guard.disarm();
                 Ok(ForegroundOutcome::Settled { snapshot, outcome })
             }
             SettlementRaceResult::ImmediateBackground => {
+                foreground_guard.disarm();
                 let snapshot = self.get_job(&job_id, None).unwrap_or(initial_snapshot);
                 Ok(ForegroundOutcome::Backgrounded {
                     snapshot,
@@ -232,6 +240,7 @@ impl AsyncJobManager {
             SettlementRaceResult::ThresholdElapsed => {
                 let promoted =
                     self.promote_to_background_for_generation(&job_id, generation, true)?;
+                foreground_guard.disarm();
                 Ok(ForegroundOutcome::Backgrounded {
                     snapshot: promoted,
                     foreground_window_spent: true,
@@ -251,6 +260,7 @@ impl AsyncJobManager {
                             .map(|(_, snap)| snap.clone())
                     })
                     .unwrap_or(initial_snapshot);
+                foreground_guard.disarm();
                 Ok(ForegroundOutcome::Cancelled { snapshot })
             }
         }
@@ -795,6 +805,34 @@ impl AsyncJobManager {
     fn bump_change_locked(&self, state: &mut ManagerState) {
         state.change_seq = state.change_seq.saturating_add(1);
         let _previous = self.inner.changes_tx.send_replace(state.change_seq);
+    }
+}
+
+struct ForegroundWaitGuard {
+    manager: AsyncJobManager,
+    job_id: JobId,
+    generation: JobGeneration,
+    armed: bool,
+}
+
+impl ForegroundWaitGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForegroundWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _released = self
+            .manager
+            .cancel_and_release_foreground_job_for_generation(
+                &self.job_id,
+                self.generation,
+                Some("foreground wait dropped"),
+            );
     }
 }
 

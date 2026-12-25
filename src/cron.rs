@@ -1,5 +1,5 @@
 //! Pure-Rust 5-field UTC cron expression parser and bounded next-fire evaluator
-//! (`P1-24`, `CS-15`, `CS-36`, `CS-37`).
+//! (`CS-15`, `CS-36`, `CS-37`).
 //!
 //! Supports standard 5-field expressions (`minute hour day_of_month month day_of_week`),
 //! macro aliases (`@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`,

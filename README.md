@@ -1,6 +1,6 @@
 # oms-async-jobs
 
-Opt-in cross-turn async job manager, unified `wait` tool with progressive idle backoff ladder, live job widgets for TUI `JobLines` HUD, and crash-safe persistent cron/interval/rate-limit scheduler (`[P1-24]`) for [OMS](https://github.com/Oh-My-Soup/oms-next).
+Opt-in cross-turn async job manager, unified `wait` tool with progressive idle backoff ladder, live job widgets for TUI `JobLines` HUD, and crash-safe persistent cron/interval/rate-limit scheduler for [OMS](https://github.com/Oh-My-Soup/oms-next).
 
 ## Capabilities
 

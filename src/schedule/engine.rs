@@ -1,4 +1,4 @@
-//! Crash-safe [`Scheduler`] engine managing `/schedule` and `/heartbeat` prompts (`P1-24`).
+//! Crash-safe [`Scheduler`] engine managing `/schedule` and `/heartbeat` prompts.
 
 use std::{
     fmt,
@@ -119,7 +119,7 @@ pub struct PollDueReport {
     pub extra_missed_slots_coalesced: u64,
 }
 
-/// Crash-safe persistent scheduler for `/schedule` and `/heartbeat` prompts (`P1-24`).
+/// Crash-safe persistent scheduler for `/schedule` and `/heartbeat` prompts.
 pub struct Scheduler {
     store: Arc<dyn ScheduleStore>,
     clock: Arc<dyn Clock>,
@@ -450,10 +450,18 @@ impl Scheduler {
     }
 
     /// Perform restart missed-run coalescing for `session_id` according to `config.missed_run_policy`.
+    ///
+    /// Fails closed with [`AsyncJobsError::Disabled`] when `config.enabled` is `false` without
+    /// modifying persisted schedules.
     pub fn recover_on_startup(
         &self,
         session_id: SessionId,
     ) -> Result<CoalesceReport, AsyncJobsError> {
+        if !self.config.enabled {
+            return Err(AsyncJobsError::Disabled(
+                "scheduled prompts are disabled".to_owned(),
+            ));
+        }
         let now = self.now_unix_ms();
         let report = self
             .store
@@ -546,15 +554,22 @@ impl Scheduler {
 
     /// Run an event-driven timer loop for `session_id` until `cancel` triggers.
     ///
-    /// Performs startup missed-run coalescing immediately, then alternates between polling due
-    /// schedules and sleeping until either the next scheduled fire time, a mutation notification,
-    /// or cooperative cancellation.
+    /// Fails closed with [`AsyncJobsError::Disabled`] when `config.enabled` is `false` without
+    /// modifying persisted schedules or entering the timer loop. When enabled, performs startup
+    /// missed-run coalescing immediately, then alternates between polling due schedules and
+    /// sleeping until either the next scheduled fire time, a mutation notification, or cooperative
+    /// cancellation.
     pub async fn run_until_cancelled(
         &self,
         session_id: SessionId,
         host: Arc<dyn ScheduleDeliveryHost>,
         mut cancel: JobCancellationToken,
     ) -> Result<(), AsyncJobsError> {
+        if !self.config.enabled {
+            return Err(AsyncJobsError::Disabled(
+                "scheduled prompts are disabled".to_owned(),
+            ));
+        }
         let _coalesced = self.recover_on_startup(session_id)?;
         let mut control_mutations = self.control_tx.subscribe();
 

@@ -809,6 +809,8 @@ struct CountingScheduleStore {
     inner: SqliteScheduleStore,
     claim_due_calls: AtomicUsize,
     restore_calls: AtomicUsize,
+    next_fire_at_calls: AtomicUsize,
+    coalesce_calls: AtomicUsize,
 }
 
 impl CountingScheduleStore {
@@ -817,6 +819,8 @@ impl CountingScheduleStore {
             inner: SqliteScheduleStore::open_in_memory().unwrap(),
             claim_due_calls: AtomicUsize::new(0),
             restore_calls: AtomicUsize::new(0),
+            next_fire_at_calls: AtomicUsize::new(0),
+            coalesce_calls: AtomicUsize::new(0),
         }
     }
 
@@ -826,6 +830,14 @@ impl CountingScheduleStore {
 
     fn restore_calls(&self) -> usize {
         self.restore_calls.load(Ordering::Acquire)
+    }
+
+    fn next_fire_calls(&self) -> usize {
+        self.next_fire_at_calls.load(Ordering::Acquire)
+    }
+
+    fn coalesce_calls(&self) -> usize {
+        self.coalesce_calls.load(Ordering::Acquire)
     }
 }
 
@@ -883,6 +895,7 @@ impl ScheduleStore for CountingScheduleStore {
     }
 
     fn next_fire_at(&self, session_id: SessionId) -> Result<Option<u64>, AsyncJobsError> {
+        self.next_fire_at_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.next_fire_at(session_id)
     }
 
@@ -892,11 +905,12 @@ impl ScheduleStore for CountingScheduleStore {
         now_unix_ms: u64,
         policy: MissedRunPolicy,
     ) -> Result<CoalesceReport, AsyncJobsError> {
+        self.coalesce_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.coalesce_missed(session_id, now_unix_ms, policy)
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn scheduler_async_loop_honors_busy_retry_backoff_and_avoids_redundant_delivery_polls() {
     let now_ms = parse_rfc3339_utc_ms("2026-12-01T00:00:00Z").unwrap();
     let clock = Arc::new(FixedClock::new(now_ms));
@@ -946,38 +960,31 @@ async fn scheduler_async_loop_honors_busy_retry_backoff_and_avoids_redundant_del
             .unwrap();
     });
 
-    // While the host remains Busy for 200ms with busy_retry_ms = 80ms, the loop must back off
-    // instead of spinning at 0ms hammering claim_due + restore_unclaimed.
+    // Under deterministic paused virtual time with busy_retry_ms = 80ms, advancing 200ms fires
+    // claims at t=0ms, t=80ms, and t=160ms (exactly 3 bounded retries; never a 0ms spin loop).
     tokio::time::sleep(Duration::from_millis(200)).await;
     let claims_while_busy = counting_store.claim_calls();
     let restores_while_busy = counting_store.restore_calls();
-    assert!(
-        (2..=5).contains(&claims_while_busy),
-        "expected bounded busy backoff retries (2..=5), got {claims_while_busy}"
+    assert_eq!(
+        claims_while_busy, 3,
+        "expected deterministic busy backoff retries at 0ms/80ms/160ms, got {claims_while_busy}"
     );
     assert_eq!(restores_while_busy, claims_while_busy);
     assert_eq!(host.count(), 0);
 
-    // Clear Busy and verify the schedule delivers once without triggering a redundant extra poll.
+    // Clear any startup recovery mutation before clearing Busy so `observer_mutations.changed()`
+    // below strictly proves that delivery itself emitted a mutation notification at t=240ms.
+    let _seen_before_delivery = *observer_mutations.borrow_and_update();
     host.busy.store(false, Ordering::Release);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while host.count() == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for deferred schedule delivery after host cleared busy"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-
-    // Observer subscribers still observe the delivery mutation once poll_due completes.
     tokio::time::timeout(Duration::from_secs(1), observer_mutations.changed())
         .await
         .expect("observer did not receive delivery mutation")
         .unwrap();
+    assert_eq!(host.count(), 1);
 
     // No redundant poll cycle may occur after delivery while idle.
     let claims_at_delivery = counting_store.claim_calls();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         counting_store.claim_calls(),
         claims_at_delivery,
@@ -1014,6 +1021,80 @@ async fn scheduler_async_loop_honors_busy_retry_backoff_and_avoids_redundant_del
         .await
         .expect("scheduler loop did not exit promptly on cancellation")
         .unwrap();
+}
+
+#[tokio::test]
+async fn disabled_scheduler_run_until_cancelled_fails_closed_without_mutating_store_or_spinning() {
+    let created_ms = parse_rfc3339_utc_ms("2026-12-01T00:00:00Z").unwrap();
+    let later_ms = parse_rfc3339_utc_ms("2026-12-01T01:00:00Z").unwrap();
+    let counting_store = Arc::new(CountingScheduleStore::open_in_memory());
+    let store: Arc<dyn ScheduleStore> = Arc::clone(&counting_store) as Arc<dyn ScheduleStore>;
+    let session = SessionId::initial();
+
+    // Seed an active recurring schedule while enabled, then move clock forward so it is overdue.
+    let enabled_scheduler = Scheduler::with_clock(
+        Arc::clone(&store),
+        SchedulerConfig::default(),
+        Arc::new(FixedClock::new(created_ms)),
+    )
+    .unwrap();
+    let created = enabled_scheduler
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: Some(ScheduleId::new("overdue-before-disable").unwrap()),
+            origin: ScheduleOrigin::Heartbeat,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: Some("pre-existing heartbeat".to_owned()),
+            prompt: "Check health".to_owned(),
+            trigger: TriggerKind::Interval {
+                interval_ms: 60_000,
+            },
+            expression_label: "every 1m".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+
+    // Reopen scheduler with enabled = false at a later timestamp where the schedule is overdue.
+    let disabled_scheduler = Scheduler::with_clock(
+        Arc::clone(&store),
+        SchedulerConfig {
+            enabled: false,
+            ..SchedulerConfig::default()
+        },
+        Arc::new(FixedClock::new(later_ms)),
+    )
+    .unwrap();
+    let host = Arc::new(RecordingHost::default());
+    let (_cancel_src, cancel_token) = JobCancellationSource::new();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        disabled_scheduler.run_until_cancelled(
+            session,
+            Arc::clone(&host) as Arc<dyn ScheduleDeliveryHost>,
+            cancel_token,
+        ),
+    )
+    .await
+    .expect("disabled run_until_cancelled must fail closed immediately instead of spinning");
+    assert!(matches!(result, Err(AsyncJobsError::Disabled(_))));
+
+    // Direct recover_on_startup also fails closed without mutating persisted state.
+    assert!(matches!(
+        disabled_scheduler.recover_on_startup(session),
+        Err(AsyncJobsError::Disabled(_))
+    ));
+
+    // Zero coalescing, claiming, or next_fire_at hammering occurred, and persisted row is intact.
+    assert_eq!(counting_store.coalesce_calls(), 0);
+    assert_eq!(counting_store.claim_calls(), 0);
+    assert_eq!(counting_store.next_fire_calls(), 0);
+    assert_eq!(host.count(), 0);
+    let persisted = disabled_scheduler
+        .get(session, &created.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted, created);
 }
 
 #[test]

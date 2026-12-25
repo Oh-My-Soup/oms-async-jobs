@@ -1,5 +1,5 @@
 //! Unified `wait` tool (`oms_sdk::Tool`) with progressive idle backoff ladder and bounded
-//! max-wait timeout (`P1-24`, RFC-0001 §4.3–§4.4).
+//! max-wait timeout (RFC-0001 §4.3–§4.4).
 
 mod render;
 
@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationBinding, CapabilitySpec, ContentBlock, MountMode,
-    SchedulingClass, SessionId, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SessionId,
+    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
@@ -420,11 +420,7 @@ impl Tool for WaitTool {
         invocation: ToolInvocation,
         mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        authorize_session_read(
-            invocation.session_id,
-            invocation.binding.as_ref(),
-            &invocation.granted_capabilities,
-        )?;
+        authorize_session_read(&invocation)?;
 
         if ctx.earlier_settled.is_settled() == Some(false) {
             ctx.earlier_settled.wait().await?;
@@ -857,31 +853,51 @@ fn is_wait_satisfied(
     }
 }
 
-fn authorize_session_read(
-    session_id: SessionId,
-    binding: Option<&AuthorizationBinding>,
-    granted: &[CapabilitySpec],
-) -> Result<(), SdkError> {
-    if let Some(auth_binding) = binding {
-        if auth_binding.session_id != session_id {
+fn authorize_session_read(invocation: &ToolInvocation) -> Result<(), SdkError> {
+    if invocation.tool_id != WAIT_TOOL_ID {
+        return Err(SdkError::CapabilityDenied(format!(
+            "wait tool invocation tool_id does not match `{WAIT_TOOL_ID}`"
+        )));
+    }
+    if let Some(auth_binding) = invocation.binding.as_ref() {
+        if auth_binding.tool_id != WAIT_TOOL_ID {
+            return Err(SdkError::CapabilityDenied(format!(
+                "wait tool authorization binding tool_id does not match `{WAIT_TOOL_ID}`"
+            )));
+        }
+        if auth_binding.session_id != invocation.session_id {
             return Err(SdkError::CapabilityDenied(format!(
                 "wait tool authorization binding session {} does not match invocation session {}",
                 auth_binding.session_id.as_u64(),
-                session_id.as_u64()
+                invocation.session_id.as_u64()
+            )));
+        }
+        if auth_binding.logical_call_id != invocation.logical_call_id {
+            return Err(SdkError::CapabilityDenied(format!(
+                "wait tool authorization binding logical_call_id {} does not match invocation logical_call_id {}",
+                auth_binding.logical_call_id.as_u64(),
+                invocation.logical_call_id.as_u64()
+            )));
+        }
+        if auth_binding.branch_id != invocation.branch_id {
+            return Err(SdkError::CapabilityDenied(format!(
+                "wait tool authorization binding branch_id {} does not match invocation branch_id {}",
+                auth_binding.branch_id.as_u64(),
+                invocation.branch_id.as_u64()
             )));
         }
     }
-    let has_read = granted.iter().any(|cap| {
+    let has_read = invocation.granted_capabilities.iter().any(|cap| {
         matches!(
             cap,
             CapabilitySpec::SessionRead { session_scope }
-                if session_scope.is_none() || *session_scope == Some(session_id)
+                if session_scope.is_none() || *session_scope == Some(invocation.session_id)
         )
     });
     if !has_read {
         return Err(SdkError::CapabilityDenied(format!(
             "wait tool for session {} requires SessionRead capability",
-            session_id.as_u64()
+            invocation.session_id.as_u64()
         )));
     }
     Ok(())

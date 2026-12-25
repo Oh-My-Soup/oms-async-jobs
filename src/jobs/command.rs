@@ -1,4 +1,4 @@
-//! `/jobs` slash-command parser, executor, and plain-text renderer (`P1-24`).
+//! `/jobs` slash-command parser, executor, and plain-text renderer.
 
 use serde::{Deserialize, Serialize};
 

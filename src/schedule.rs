@@ -1,5 +1,5 @@
 //! Crash-safe persistent scheduler domain types, triggers, iteration caps, and rate-limit
-//! reset helpers (`P1-24`).
+//! reset helpers.
 
 pub mod commands;
 pub mod engine;

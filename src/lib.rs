@@ -1,5 +1,5 @@
 //! `oms-async-jobs` — Cross-turn async job manager, unified `wait` ladder, live job widgets,
-//! and crash-safe cron/interval/rate-limit scheduler for OMS v2 (`P1-24`, RFC-0001 §4.3–§4.4).
+//! and crash-safe cron/interval/rate-limit scheduler for OMS v2 (RFC-0001 §4.3–§4.4).
 //!
 //! # Security & Engineering Guarantees
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`).

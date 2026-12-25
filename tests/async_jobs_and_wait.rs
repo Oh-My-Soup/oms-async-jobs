@@ -28,7 +28,7 @@ use oms_sdk::{
     ProgressSink, SdkError, Tool, ToolExecutionContext,
 };
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 
 fn make_invocation(session_id: SessionId, args: serde_json::Value) -> ToolInvocation {
     ToolInvocation {
@@ -1444,7 +1444,111 @@ async fn wait_tool_denies_empty_or_mismatched_capabilities_fail_closed_with_or_w
     assert_eq!(details.outcome, WaitOutcome::NothingToWaitFor);
 }
 
+struct NotifyingProgressSink {
+    notified: Arc<Notify>,
+}
+
+#[async_trait]
+impl ProgressSink for NotifyingProgressSink {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.notified.notify_one();
+        Ok(())
+    }
+}
+
 #[tokio::test]
+async fn wait_tool_denies_authorization_binding_mismatched_tool_call_or_branch_fail_closed() {
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig::default()).unwrap();
+    let session = SessionId::initial();
+    let call_one = LogicalCallId::initial();
+    let call_two = call_one.checked_next().unwrap();
+    let branch_one = BranchId::initial();
+    let branch_two = branch_one.checked_next().unwrap();
+    let wait_tool = WaitTool::new(manager, WaitToolConfig::default()).unwrap();
+
+    // Wrong invocation tool_id fails closed even without a binding.
+    let mut wrong_invocation_tool = make_invocation(session, json!({}));
+    wrong_invocation_tool.tool_id = "bash".to_owned();
+    assert!(matches!(
+        wait_tool
+            .execute(
+                wrong_invocation_tool,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // AuthorizationBinding bound to a different tool in the same session fails closed.
+    let mut mismatched_tool = make_invocation(session, json!({}));
+    let mut wrong_tool_binding = make_auth_binding(session);
+    wrong_tool_binding.tool_id = "bash".to_owned();
+    mismatched_tool.binding = Some(wrong_tool_binding);
+    mismatched_tool.granted_capabilities = vec![CapabilitySpec::SessionRead {
+        session_scope: None,
+    }];
+    assert!(matches!(
+        wait_tool
+            .execute(
+                mismatched_tool,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // AuthorizationBinding bound to a different logical_call_id in the same session fails closed.
+    let mut mismatched_call = make_invocation(session, json!({}));
+    mismatched_call.logical_call_id = call_one;
+    let mut wrong_call_binding = make_auth_binding(session);
+    wrong_call_binding.logical_call_id = call_two;
+    mismatched_call.binding = Some(wrong_call_binding);
+    assert!(matches!(
+        wait_tool
+            .execute(
+                mismatched_call,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // AuthorizationBinding bound to a different branch_id in the same session fails closed.
+    let mut mismatched_branch = make_invocation(session, json!({}));
+    mismatched_branch.branch_id = branch_one;
+    let mut wrong_branch_binding = make_auth_binding(session);
+    wrong_branch_binding.branch_id = branch_two;
+    mismatched_branch.binding = Some(wrong_branch_binding);
+    assert!(matches!(
+        wait_tool
+            .execute(
+                mismatched_branch,
+                make_context(CancelSignal::never(), EarlierSettled::default()),
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Matching tool_id, session_id, logical_call_id, and branch_id succeeds.
+    let mut matching_bound = make_invocation(session, json!({}));
+    matching_bound.logical_call_id = call_two;
+    matching_bound.branch_id = branch_two;
+    let mut matching_binding = make_auth_binding(session);
+    matching_binding.logical_call_id = call_two;
+    matching_binding.branch_id = branch_two;
+    matching_bound.binding = Some(matching_binding);
+    let output = wait_tool
+        .execute(
+            matching_bound,
+            make_context(CancelSignal::never(), EarlierSettled::default()),
+        )
+        .await
+        .unwrap();
+    let details: WaitToolDetails = serde_json::from_value(output.details_json).unwrap();
+    assert_eq!(details.outcome, WaitOutcome::NothingToWaitFor);
+}
+
+#[tokio::test(start_paused = true)]
 async fn wait_tool_surfaces_jobs_evicted_in_flight_for_settled_and_idle_timeout_outcomes() {
     let clock = Arc::new(FixedClock::new(100_000));
     let manager = AsyncJobManager::with_clock(
@@ -1461,9 +1565,9 @@ async fn wait_tool_surfaces_jobs_evicted_in_flight_for_settled_and_idle_timeout_
         manager.clone(),
         WaitToolConfig {
             ladder: WaitIdleLadderConfig {
-                steps_ms: vec![40, 200],
+                steps_ms: vec![5_000, 10_000],
                 reset_after_gap_ms: 60_000,
-                hard_max_wait_ms: 5_000,
+                hard_max_wait_ms: 10_000,
             },
             settle_coalesce_ms: 0,
             ..WaitToolConfig::default()
@@ -1471,34 +1575,30 @@ async fn wait_tool_surfaces_jobs_evicted_in_flight_for_settled_and_idle_timeout_
     )
     .unwrap();
 
-    // Settled path: watched job completes and is evicted while wait is in flight.
+    // Settled path: watched job completes and is evicted while wait is actively in flight
+    // inside a long 5s wait window (virtual time via start_paused eliminates timer races).
     let (evicted_in_flight, _) = manager
         .register_external_job(JobSpec::new(session, JobKind::Task, "ephemeral worker"))
         .unwrap();
-    let mgr_clone = manager.clone();
-    let clock_clone = clock.clone();
-    let evicted_id = evicted_in_flight.id.clone();
-    let evictor = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        mgr_clone
-            .complete_job(&evicted_id, "finished rapidly", Some(0))
-            .unwrap();
-        clock_clone.advance_ms(100);
-        assert_eq!(mgr_clone.evict_expired(), 1);
-    });
+    let mut settled_fut = Box::pin(wait_tool.execute(
+        make_invocation(
+            session,
+            json!({ "job_ids": [evicted_in_flight.id.as_str()] }),
+        ),
+        make_context(CancelSignal::never(), EarlierSettled::default()),
+    ));
+    tokio::select! {
+        _ = &mut settled_fut => panic!("wait returned before watched job settled"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
 
-    let settled_out = wait_tool
-        .execute(
-            make_invocation(
-                session,
-                json!({ "job_ids": [evicted_in_flight.id.as_str()] }),
-            ),
-            make_context(CancelSignal::never(), EarlierSettled::default()),
-        )
-        .await
+    manager
+        .complete_job(&evicted_in_flight.id, "finished rapidly", Some(0))
         .unwrap();
-    evictor.await.unwrap();
+    clock.advance_ms(100);
+    assert_eq!(manager.evict_expired(), 1);
 
+    let settled_out = settled_fut.await.unwrap();
     let settled_details: WaitToolDetails =
         serde_json::from_value(settled_out.details_json).unwrap();
     assert_eq!(settled_details.outcome, WaitOutcome::Settled);
@@ -1517,40 +1617,52 @@ async fn wait_tool_surfaces_jobs_evicted_in_flight_for_settled_and_idle_timeout_
     assert!(settled_text.contains(evicted_in_flight.id.as_str()));
     assert!(settled_text.contains("evicted: expired"));
 
-    // IdleTimeout path in WaitMode::All: one watched job completes and is evicted while sibling stays running.
+    // IdleTimeout path in WaitMode::All: synchronize on WaitTool observing the in-flight
+    // eviction of `job_fast` via ProgressSink before advancing to the idle deadline.
     let (job_fast, _) = manager
         .register_external_job(JobSpec::new(session, JobKind::Task, "fast evicted sibling"))
         .unwrap();
     let (job_slow, _) = manager
         .register_external_job(JobSpec::new(session, JobKind::Task, "slow active sibling"))
         .unwrap();
-    let mgr_two = manager.clone();
-    let clock_two = clock.clone();
-    let fast_id = job_fast.id.clone();
-    let sibling_evictor = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        mgr_two
-            .complete_job(&fast_id, "fast finished", Some(0))
-            .unwrap();
-        clock_two.advance_ms(100);
-        assert_eq!(mgr_two.evict_expired(), 1);
-    });
+    let progress_seen = Arc::new(Notify::new());
+    let mut timeout_ctx = make_context(CancelSignal::never(), EarlierSettled::default());
+    timeout_ctx.progress = ProgressReporter::new(
+        LogicalCallId::initial(),
+        Arc::new(NotifyingProgressSink {
+            notified: Arc::clone(&progress_seen),
+        }),
+    );
+    let mut idle_wait_future = Box::pin(wait_tool.execute(
+        make_invocation(
+            session,
+            json!({
+                "job_ids": [job_fast.id.as_str(), job_slow.id.as_str()],
+                "mode": "all",
+                "max_wait_ms": 500
+            }),
+        ),
+        timeout_ctx,
+    ));
+    tokio::select! {
+        _ = &mut idle_wait_future => panic!("wait returned before sibling eviction"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
 
-    let timeout_out = wait_tool
-        .execute(
-            make_invocation(
-                session,
-                json!({
-                    "job_ids": [job_fast.id.as_str(), job_slow.id.as_str()],
-                    "mode": "all"
-                }),
-            ),
-            make_context(CancelSignal::never(), EarlierSettled::default()),
-        )
-        .await
+    manager
+        .complete_job(&job_fast.id, "fast finished", Some(0))
         .unwrap();
-    sibling_evictor.await.unwrap();
+    clock.advance_ms(100);
+    assert_eq!(manager.evict_expired(), 1);
 
+    // Wait explicitly until WaitTool processes the eviction notification before the 500ms deadline.
+    tokio::select! {
+        biased;
+        () = progress_seen.notified() => {}
+        _ = &mut idle_wait_future => panic!("wait returned before idle deadline"),
+    }
+
+    let timeout_out = idle_wait_future.await.unwrap();
     let timeout_details: WaitToolDetails =
         serde_json::from_value(timeout_out.details_json).unwrap();
     assert_eq!(timeout_details.outcome, WaitOutcome::IdleTimeout);
@@ -1851,4 +1963,137 @@ fn job_manager_redacts_prefixed_env_header_and_database_url_secrets_across_label
                 .contains(secret)
         );
     }
+}
+
+#[tokio::test]
+async fn dropping_run_with_auto_background_cancels_worker_and_releases_foreground_slot_without_leaking()
+ {
+    let clock = Arc::new(FixedClock::new(400_000));
+    let manager = AsyncJobManager::with_clock(
+        AsyncJobManagerConfig {
+            auto_background: AutoBackgroundConfig::with_threshold_ms(60_000),
+            max_running_jobs: 1,
+            max_retained_jobs: 1,
+            retention_ms: 0,
+            consumed_eviction_ms: 0,
+            ..AsyncJobManagerConfig::default()
+        },
+        clock,
+    )
+    .unwrap();
+    let session = SessionId::initial();
+    let fg_filter = JobFilter::for_session(session).including_foreground();
+
+    // Case 1: Drop the foreground future while the spawned worker is still running (e.g. via
+    // tokio::select! or invocation timeout). Repeated drops must cancel each worker and release
+    // both the running slot and the retained record slot without exhausting max_retained_jobs.
+    for iteration in 0..3usize {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let mut fg_fut = Box::pin(manager.run_with_auto_background(
+            JobSpec::new(
+                session,
+                JobKind::Bash,
+                format!("dropped-running-{iteration}"),
+            ),
+            None,
+            None,
+            None,
+            move |ctx| async move {
+                let mut cancel_token = ctx.clone_cancel_token();
+                started_tx.send(ctx.job_id().clone()).unwrap();
+                cancel_token.cancelled().await;
+                let reason = cancel_token.reason();
+                cancelled_tx.send(reason.clone()).unwrap();
+                JobOutcome::Cancelled { reason }
+            },
+        ));
+
+        let job_id = tokio::select! {
+            _ = &mut fg_fut => panic!("foreground wait completed before worker cancellation"),
+            started = started_rx => started.unwrap(),
+        };
+        assert_eq!(manager.available_slots(), 0);
+        assert!(manager.get_job(&job_id, Some(&fg_filter)).is_some());
+
+        drop(fg_fut);
+
+        let cancel_reason = tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
+            .await
+            .expect("worker cancellation token was not signalled when foreground future dropped")
+            .unwrap();
+        assert_eq!(cancel_reason.as_deref(), Some("foreground wait dropped"));
+        assert_eq!(manager.available_slots(), 1);
+        assert!(manager.get_job(&job_id, Some(&fg_filter)).is_none());
+        assert_eq!(manager.list_jobs(Some(&fg_filter)).len(), 0);
+        assert_eq!(manager.evicted_jobs(None).len(), 0);
+    }
+
+    // Case 2: Drop the foreground future AFTER the worker has already settled into a terminal
+    // Foreground row, before run_with_auto_background is polled again. The Drop guard must still
+    // release the settled Foreground record so max_retained_jobs = 1 is never leaked.
+    let (started_tx, started_rx) = oneshot::channel();
+    let (finish_tx, finish_rx) = oneshot::channel::<()>();
+    let mut changes_rx = manager.subscribe_changes();
+    let mut settled_drop_fut = Box::pin(manager.run_with_auto_background(
+        JobSpec::new(session, JobKind::Bash, "dropped-after-settlement"),
+        None,
+        None,
+        None,
+        move |ctx| async move {
+            started_tx.send(ctx.job_id().clone()).unwrap();
+            finish_rx.await.unwrap();
+            JobOutcome::Completed {
+                summary: "finished before repoll".to_owned(),
+                exit_code: Some(0),
+            }
+        },
+    ));
+
+    let settled_job_id = tokio::select! {
+        _ = &mut settled_drop_fut => panic!("foreground wait completed before gate opened"),
+        started = started_rx => started.unwrap(),
+    };
+    finish_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if manager
+                .get_job(&settled_job_id, Some(&fg_filter))
+                .is_some_and(|snap| snap.status == JobStatus::Completed)
+            {
+                break;
+            }
+            changes_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("worker did not settle before drop");
+
+    drop(settled_drop_fut);
+
+    assert_eq!(manager.available_slots(), 1);
+    assert!(manager.get_job(&settled_job_id, Some(&fg_filter)).is_none());
+    assert_eq!(manager.list_jobs(Some(&fg_filter)).len(), 0);
+    assert_eq!(manager.evicted_jobs(None).len(), 0);
+
+    // A fresh foreground job succeeds immediately with max_retained_jobs = 1 (no CapacityExceeded).
+    let fresh = manager
+        .run_with_auto_background(
+            JobSpec::new(session, JobKind::Bash, "fresh-after-drops"),
+            None,
+            None,
+            None,
+            |_ctx| async {
+                JobOutcome::Completed {
+                    summary: "slot healthy".to_owned(),
+                    exit_code: Some(0),
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(fresh, ForegroundOutcome::Settled { .. }));
+    assert_eq!(manager.available_slots(), 1);
+    assert_eq!(manager.list_jobs(Some(&fg_filter)).len(), 0);
 }
