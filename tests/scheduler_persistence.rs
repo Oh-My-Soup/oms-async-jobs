@@ -1,0 +1,568 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_async_jobs::{
+    AsyncJobsError, CreateScheduleInput, DEFAULT_RATE_LIMIT_RESET_GRACE_MS, DeliveryOutcome,
+    HeartbeatSlashCommand, HeartbeatsManageCommand, InMemoryScheduleStore, JobCancellationSource,
+    JsonScheduleStore, MaxIterations, MissedRunPolicy, ScheduleDeliveryHost, ScheduleDeliveryMode,
+    ScheduleOrigin, ScheduleSlashCommand, ScheduleStatus, ScheduleStore, ScheduledPromptRecord,
+    Scheduler, SchedulerConfig, SecretRedactor, SqliteScheduleStore, TriggerKind,
+    UsageWindowSnapshot, build_scheduled_prompt_text, format_schedule_list, format_schedule_record,
+    format_schedule_status_line, parse_heartbeat_command, parse_heartbeat_trigger,
+    parse_heartbeats_manage_command, parse_rfc3339_utc_ms, parse_schedule_command,
+    resolve_rate_limit_reset_at, resolve_schedule_when,
+};
+use oms_contracts::SessionId;
+use oms_sdk::{Clock, FixedClock};
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct RecordingHost {
+    delivered: Mutex<Vec<(String, String)>>,
+    busy: AtomicBool,
+    fail_once: AtomicBool,
+}
+
+impl RecordingHost {
+    fn count(&self) -> usize {
+        self.delivered.lock().unwrap().len()
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        self.delivered.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ScheduleDeliveryHost for RecordingHost {
+    async fn deliver(
+        &self,
+        record: &ScheduledPromptRecord,
+        prompt_text: String,
+    ) -> Result<DeliveryOutcome, AsyncJobsError> {
+        if self.busy.load(Ordering::Acquire) {
+            return Ok(DeliveryOutcome::Busy);
+        }
+        if self.fail_once.swap(false, Ordering::AcqRel) {
+            return Err(AsyncJobsError::Storage(
+                "delivery failed with token=sk-secretvalue123456".to_owned(),
+            ));
+        }
+        self.delivered
+            .lock()
+            .unwrap()
+            .push((record.id.as_str().to_owned(), prompt_text));
+        Ok(DeliveryOutcome::Delivered)
+    }
+}
+
+#[tokio::test]
+async fn sqlite_store_persists_across_restart_coalesces_missed_runs_and_drops_handles_before_cleanup()
+ {
+    let base_dir = TempDir::new().unwrap();
+    let owned_dir = base_dir.path().join("sqlite-drop-check");
+    let db_path = owned_dir.join("schedules.sqlite3");
+    let session = SessionId::initial();
+    let start_ms = parse_rfc3339_utc_ms("2026-05-01T00:00:00Z").unwrap();
+
+    // Process 1: create an interval schedule (every 60s) and a cron schedule (every 15m).
+    {
+        let clock = Arc::new(FixedClock::new(start_ms));
+        let store: Arc<dyn ScheduleStore> = Arc::new(SqliteScheduleStore::open(&db_path).unwrap());
+        let scheduler = Scheduler::with_clock(store, SchedulerConfig::default(), clock).unwrap();
+
+        scheduler
+            .create(CreateScheduleInput {
+                session_id: session,
+                id: None,
+                origin: ScheduleOrigin::Heartbeat,
+                delivery_mode: ScheduleDeliveryMode::FollowUp,
+                label: Some("health check".to_owned()),
+                prompt: "Check build health".to_owned(),
+                trigger: TriggerKind::Interval {
+                    interval_ms: 60_000,
+                },
+                expression_label: "every 1m".to_owned(),
+                max_iterations: None,
+            })
+            .unwrap();
+
+        scheduler
+            .create(CreateScheduleInput {
+                session_id: session,
+                id: None,
+                origin: ScheduleOrigin::Heartbeat,
+                delivery_mode: ScheduleDeliveryMode::Steer,
+                label: Some("quarter hour".to_owned()),
+                prompt: "Summarize CI".to_owned(),
+                trigger: TriggerKind::Cron {
+                    expression: "*/15 * * * *".to_owned(),
+                },
+                expression_label: "*/15 * * * *".to_owned(),
+                max_iterations: None,
+            })
+            .unwrap();
+    }
+
+    // Process 2: restart 2 hours later (120 missed 1m slots and 8 missed 15m cron slots!).
+    let restart_ms = parse_rfc3339_utc_ms("2026-05-01T02:00:00Z").unwrap();
+    {
+        let clock = Arc::new(FixedClock::new(restart_ms));
+        let store: Arc<dyn ScheduleStore> = Arc::new(SqliteScheduleStore::open(&db_path).unwrap());
+        let scheduler =
+            Scheduler::with_clock(store, SchedulerConfig::default(), clock.clone()).unwrap();
+        let host = RecordingHost::default();
+
+        let coalesce = scheduler.recover_on_startup(session).unwrap();
+        assert_eq!(coalesce.schedules_affected, 2);
+        assert_eq!(coalesce.pending_late_fires, 2);
+        assert!(coalesce.total_missed_slots_coalesced >= 120);
+
+        // Poll delivers each schedule EXACTLY ONCE (never a replay storm!).
+        let poll = scheduler.poll_due(session, &host).await.unwrap();
+        assert_eq!(poll.delivered.len(), 2);
+        assert_eq!(host.count(), 2);
+
+        // Immediate second poll delivers ZERO because next_fire_at advanced strictly past restart_ms.
+        let second_poll = scheduler.poll_due(session, &host).await.unwrap();
+        assert_eq!(second_poll.delivered.len(), 0);
+        assert_eq!(host.count(), 2);
+
+        let listed = scheduler.list(session, false).unwrap();
+        assert_eq!(listed.len(), 2);
+        for rec in &listed {
+            assert_eq!(rec.run_count, 1);
+            assert!(rec.next_fire_at_unix_ms.unwrap() > restart_ms);
+        }
+
+        // Explicitly drop scheduler + store handles before directory removal (Windows CI safety).
+        drop(scheduler);
+    }
+
+    std::fs::remove_dir_all(&owned_dir).unwrap();
+    assert!(!owned_dir.exists());
+}
+
+#[tokio::test]
+async fn json_store_atomic_persistence_crash_safe_claim_busy_rollback_and_skip_policy() {
+    let dir = TempDir::new().unwrap();
+    let json_path = dir.path().join("scheduled-prompts.json");
+    let session = SessionId::initial();
+    let start_ms = parse_rfc3339_utc_ms("2026-06-01T08:00:00Z").unwrap();
+    let clock = Arc::new(FixedClock::new(start_ms));
+
+    let store: Arc<dyn ScheduleStore> = Arc::new(JsonScheduleStore::open(&json_path).unwrap());
+    let scheduler = Scheduler::with_clock(
+        store,
+        SchedulerConfig {
+            redactor: SecretRedactor::new().with_literal("my-secret-prompt-token"),
+            ..SchedulerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+
+    let created = scheduler
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: None,
+            origin: ScheduleOrigin::Schedule,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: None,
+            prompt: "Deploy with my-secret-prompt-token".to_owned(),
+            trigger: TriggerKind::Interval {
+                interval_ms: 30_000,
+            },
+            expression_label: "every 30s".to_owned(),
+            max_iterations: Some(MaxIterations::new(2).unwrap()),
+        })
+        .unwrap();
+    assert!(!created.prompt.contains("my-secret-prompt-token"));
+    assert!(!format!("{created:?}").contains("my-secret-prompt-token"));
+
+    // Advance to first due time; host is Busy -> claim rolls back unfired!
+    clock.advance_ms(30_000);
+    let host = RecordingHost::default();
+    host.busy.store(true, Ordering::Release);
+    let busy_report = scheduler.poll_due(session, &host).await.unwrap();
+    assert_eq!(busy_report.delivered.len(), 0);
+    assert_eq!(busy_report.deferred_busy, vec![created.id.clone()]);
+    assert_eq!(
+        scheduler
+            .get(session, &created.id)
+            .unwrap()
+            .unwrap()
+            .run_count,
+        0
+    );
+
+    // Host recovers, but fails once -> claim is STILL persisted (no duplicate retry!) and last_error is redacted.
+    host.busy.store(false, Ordering::Release);
+    host.fail_once.store(true, Ordering::Release);
+    let err_report = scheduler.poll_due(session, &host).await.unwrap();
+    assert_eq!(err_report.failed, vec![created.id.clone()]);
+    let after_err = scheduler.get(session, &created.id).unwrap().unwrap();
+    assert_eq!(after_err.run_count, 1);
+    assert!(after_err.last_error.as_deref().is_some());
+    assert!(
+        !after_err
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("sk-secretvalue123456")
+    );
+
+    // Reload from disk into a new Scheduler instance and fire iteration 2/2 -> transitions to Completed!
+    drop(scheduler);
+    clock.advance_ms(30_000);
+    let reloaded_store: Arc<dyn ScheduleStore> =
+        Arc::new(JsonScheduleStore::open(&json_path).unwrap());
+    let reloaded =
+        Scheduler::with_clock(reloaded_store, SchedulerConfig::default(), clock.clone()).unwrap();
+    let final_poll = reloaded.poll_due(session, &host).await.unwrap();
+    assert_eq!(final_poll.delivered, vec![created.id.clone()]);
+    let completed = reloaded.get(session, &created.id).unwrap().unwrap();
+    assert_eq!(completed.status, ScheduleStatus::Completed);
+    assert_eq!(completed.run_count, 2);
+    assert_eq!(completed.next_fire_at_unix_ms, None);
+
+    // Verify SkipMissedToNextFuture skips overdue recurring runs without firing late.
+    let recurring = reloaded
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: None,
+            origin: ScheduleOrigin::Heartbeat,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: Some("skip test".to_owned()),
+            prompt: "Ping".to_owned(),
+            trigger: TriggerKind::Interval {
+                interval_ms: 60_000,
+            },
+            expression_label: "every 1m".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+    clock.advance_ms(10 * 60_000);
+    let skip_store: Arc<dyn ScheduleStore> = Arc::new(JsonScheduleStore::open(&json_path).unwrap());
+    let skip_scheduler = Scheduler::with_clock(
+        skip_store,
+        SchedulerConfig {
+            missed_run_policy: MissedRunPolicy::SkipMissedToNextFuture,
+            ..SchedulerConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let skipped = skip_scheduler.recover_on_startup(session).unwrap();
+    assert_eq!(skipped.schedules_affected, 1);
+    assert_eq!(skipped.skipped_or_expired, 1);
+    assert_eq!(skipped.pending_late_fires, 0);
+    assert_eq!(
+        skip_scheduler
+            .poll_due(session, &host)
+            .await
+            .unwrap()
+            .delivered
+            .len(),
+        0
+    );
+    let skipped_rec = skip_scheduler.get(session, &recurring.id).unwrap().unwrap();
+    assert!(skipped_rec.next_fire_at_unix_ms.unwrap() > clock.now_unix_ms());
+    assert!(skipped_rec.missed_runs_coalesced >= 10);
+}
+
+#[tokio::test]
+async fn rate_limit_reset_trigger_pause_resume_cancel_and_session_isolation() {
+    let start_ms = parse_rfc3339_utc_ms("2026-07-01T12:00:00Z").unwrap();
+    let clock = Arc::new(FixedClock::new(start_ms));
+    let store: Arc<dyn ScheduleStore> = Arc::new(InMemoryScheduleStore::new());
+    let scheduler =
+        Scheduler::with_clock(store, SchedulerConfig::default(), clock.clone()).unwrap();
+    let session_a = SessionId::initial();
+    let session_b = session_a.checked_next().unwrap();
+
+    // Resolve rate-limit reset preferring latest exhausted window / explicit block.
+    let resolved_reset = resolve_rate_limit_reset_at(
+        start_ms,
+        &[start_ms + 120_000],
+        &[
+            UsageWindowSnapshot {
+                resets_at_unix_ms: start_ms + 300_000,
+                exhausted: true,
+            },
+            UsageWindowSnapshot {
+                resets_at_unix_ms: start_ms + 60_000,
+                exhausted: false,
+            },
+        ],
+    );
+    assert_eq!(resolved_reset, Some(start_ms + 300_000));
+
+    // Create a RateLimitReset schedule initially unarmed, then arm via notify_rate_limit_reset.
+    let rl_sched = scheduler
+        .create(CreateScheduleInput {
+            session_id: session_a,
+            id: None,
+            origin: ScheduleOrigin::Schedule,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: None,
+            prompt: "Resume refactoring".to_owned(),
+            trigger: TriggerKind::RateLimitReset {
+                provider_key: Some("anthropic/active".to_owned()),
+                reset_at_unix_ms: None,
+                grace_ms: DEFAULT_RATE_LIMIT_RESET_GRACE_MS,
+            },
+            expression_label: "reset".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+    assert_eq!(rl_sched.next_fire_at_unix_ms, None);
+
+    // Notification for a different provider does not arm it.
+    assert_eq!(
+        scheduler
+            .notify_rate_limit_reset(session_a, Some("openai/active"), start_ms + 100_000)
+            .unwrap()
+            .len(),
+        0
+    );
+    let armed = scheduler
+        .notify_rate_limit_reset(session_a, Some("anthropic/active"), start_ms + 100_000)
+        .unwrap();
+    assert_eq!(armed.len(), 1);
+    assert_eq!(
+        armed[0].next_fire_at_unix_ms,
+        Some(start_ms + 100_000 + DEFAULT_RATE_LIMIT_RESET_GRACE_MS)
+    );
+
+    // Session B cannot pause or cancel Session A's schedule.
+    assert!(
+        scheduler
+            .pause(session_b, rl_sched.id.as_str())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scheduler
+            .cancel(session_b, rl_sched.id.as_str())
+            .unwrap()
+            .is_none()
+    );
+
+    // Pause clears next_fire_at; resume restores it and fires once when due.
+    let paused = scheduler
+        .pause(session_a, rl_sched.id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.status, ScheduleStatus::Paused);
+    assert_eq!(paused.next_fire_at_unix_ms, None);
+
+    clock.advance_ms(200_000);
+    let resumed = scheduler
+        .resume(session_a, rl_sched.id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, ScheduleStatus::Active);
+    assert_eq!(resumed.next_fire_at_unix_ms, Some(clock.now_unix_ms()));
+
+    let host = RecordingHost::default();
+    let poll = scheduler.poll_due(session_a, &host).await.unwrap();
+    assert_eq!(poll.delivered, vec![rl_sched.id.clone()]);
+    // Schedule origin delivers verbatim prompt (not wrapped as heartbeat).
+    assert_eq!(host.entries()[0].1, "Resume refactoring");
+    assert_eq!(
+        scheduler
+            .get(session_a, &rl_sched.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ScheduleStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn scheduler_async_loop_fires_due_schedule_and_stops_cleanly_on_cancellation() {
+    let now_ms = parse_rfc3339_utc_ms("2026-08-01T00:00:00Z").unwrap();
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let store: Arc<dyn ScheduleStore> = Arc::new(SqliteScheduleStore::open_in_memory().unwrap());
+    let scheduler =
+        Arc::new(Scheduler::with_clock(store, SchedulerConfig::default(), clock.clone()).unwrap());
+    let session = SessionId::initial();
+    let host = Arc::new(RecordingHost::default());
+    let (cancel_src, cancel_token) = JobCancellationSource::new();
+
+    scheduler
+        .create(CreateScheduleInput {
+            session_id: session,
+            id: None,
+            origin: ScheduleOrigin::Heartbeat,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: Some("boot check".to_owned()),
+            prompt: "Run status probe".to_owned(),
+            trigger: TriggerKind::OneShot {
+                fire_at_unix_ms: now_ms,
+            },
+            expression_label: "in 0s".to_owned(),
+            max_iterations: None,
+        })
+        .unwrap();
+
+    let sched_clone = Arc::clone(&scheduler);
+    let host_clone = Arc::clone(&host);
+    let loop_handle = tokio::spawn(async move {
+        sched_clone
+            .run_until_cancelled(session, host_clone, cancel_token)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cancel_src.cancel(Some("shutdown".to_owned()));
+    loop_handle.await.unwrap();
+
+    let entries = host.entries();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].1.contains("automated heartbeat"));
+    assert!(entries[0].1.contains("Run status probe"));
+}
+
+#[test]
+fn slash_command_parsers_and_formatters_cover_schedule_and_heartbeat_grammars() {
+    let now_ms = parse_rfc3339_utc_ms("2026-09-01T10:00:00Z").unwrap();
+
+    assert_eq!(
+        parse_schedule_command("").unwrap(),
+        ScheduleSlashCommand::List
+    );
+    assert_eq!(
+        parse_schedule_command("cancel all").unwrap(),
+        ScheduleSlashCommand::Cancel {
+            target: "all".to_owned()
+        }
+    );
+    assert_eq!(
+        parse_schedule_command("2h30m run full suite").unwrap(),
+        ScheduleSlashCommand::Add {
+            when: "2h30m".to_owned(),
+            prompt: "run full suite".to_owned(),
+        }
+    );
+
+    let dur = resolve_schedule_when("2h30m", now_ms, None, None).unwrap();
+    assert_eq!(
+        dur,
+        TriggerKind::OneShot {
+            fire_at_unix_ms: now_ms + 9_000_000
+        }
+    );
+    let clk = resolve_schedule_when("14:05", now_ms, None, None).unwrap();
+    assert_eq!(
+        clk,
+        TriggerKind::OneShot {
+            fire_at_unix_ms: parse_rfc3339_utc_ms("2026-09-01T14:05:00Z").unwrap()
+        }
+    );
+    let reset_trig = resolve_schedule_when("reset", now_ms, Some(now_ms + 60_000), None).unwrap();
+    assert!(matches!(reset_trig, TriggerKind::RateLimitReset { .. }));
+    assert!(resolve_schedule_when("reset", now_ms, None, None).is_err());
+
+    let hb_cmd =
+        parse_heartbeat_command("\"0 9 * * 1\" Check weekly digest --steer --max-iterations 4")
+            .unwrap();
+    assert_eq!(
+        hb_cmd,
+        HeartbeatSlashCommand::Set {
+            schedule_text: "0 9 * * 1".to_owned(),
+            prompt: "Check weekly digest".to_owned(),
+            delivery_mode: Some(ScheduleDeliveryMode::Steer),
+            max_iterations: Some(MaxIterations::new(4).unwrap()),
+        }
+    );
+    // Preserve multiple distinct quoted substrings in a heartbeat prompt.
+    let quoted_hb = parse_heartbeat_command("every 5m \"Check\" and \"verify\"").unwrap();
+    assert_eq!(
+        quoted_hb,
+        HeartbeatSlashCommand::Set {
+            schedule_text: "every 5m".to_owned(),
+            prompt: "\"Check\" and \"verify\"".to_owned(),
+            delivery_mode: None,
+            max_iterations: None,
+        }
+    );
+
+    let (trigger, expr) = parse_heartbeat_trigger("every 5m", now_ms, None, None).unwrap();
+    assert_eq!(
+        trigger,
+        TriggerKind::Interval {
+            interval_ms: 300_000
+        }
+    );
+    assert_eq!(expr, "every 5m");
+
+    assert_eq!(
+        parse_heartbeats_manage_command("pause all").unwrap(),
+        HeartbeatsManageCommand::Pause {
+            target: "all".to_owned()
+        }
+    );
+
+    let store = Arc::new(InMemoryScheduleStore::new());
+    let scheduler = Scheduler::with_clock(
+        store,
+        SchedulerConfig::default(),
+        Arc::new(FixedClock::new(now_ms)),
+    )
+    .unwrap();
+    let rec = scheduler
+        .create(CreateScheduleInput {
+            session_id: SessionId::initial(),
+            id: None,
+            origin: ScheduleOrigin::Heartbeat,
+            delivery_mode: ScheduleDeliveryMode::FollowUp,
+            label: Some("digest".to_owned()),
+            prompt: "Summarize PRs".to_owned(),
+            trigger,
+            expression_label: expr,
+            max_iterations: Some(MaxIterations::new(3).unwrap()),
+        })
+        .unwrap();
+
+    assert!(build_scheduled_prompt_text(&rec).contains("automated heartbeat"));
+    assert!(format_schedule_record(&rec).contains("runs=0/3"));
+    assert!(format_schedule_list(std::slice::from_ref(&rec), now_ms).contains("Summarize PRs"));
+    assert!(
+        format_schedule_status_line(std::slice::from_ref(&rec), now_ms)
+            .unwrap()
+            .contains("scheduled")
+    );
+}
+
+#[test]
+fn json_store_fails_closed_on_corrupt_payload_and_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let corrupt_path = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, b"{ not valid json").unwrap();
+    assert!(JsonScheduleStore::open(&corrupt_path).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = dir.path().join("real.json");
+        std::fs::write(&target, b"{\"schema_version\":1,\"schedules\":[]}").unwrap();
+        let link = dir.path().join("link.json");
+        symlink(&target, &link).unwrap();
+        assert!(JsonScheduleStore::open(&link).is_err());
+
+        let db_target = dir.path().join("real.sqlite");
+        std::fs::write(&db_target, b"").unwrap();
+        let db_link = dir.path().join("link.sqlite");
+        symlink(&db_target, &db_link).unwrap();
+        assert!(SqliteScheduleStore::open(&db_link).is_err());
+    }
+}

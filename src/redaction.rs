@@ -1,0 +1,505 @@
+//! Zero-dependency secret redaction and terminal-safe text scrubbing (`CS-54`, `CS-55`, `R19`).
+//!
+//! Ensures credentials, private keys, authorization headers, URL userinfo passwords, and
+//! registered literal secrets never persist in job output buffers, HUD widgets, schedules,
+//! or `Debug` output.
+
+use std::fmt;
+
+use oms_sdk::sanitize_terminal_text;
+
+/// Replacement sentinel substituted for detected secret values.
+pub const REDACTED_MARKER: &str = "[REDACTED]";
+
+/// Minimum byte length for registered literal secret redaction (`CS-55`).
+pub const MIN_REDACTED_LITERAL_BYTES: usize = 8;
+
+/// Maximum number of registered secret literals retained in a [`SecretRedactor`] (`CS-37`).
+pub const MAX_REDACTED_LITERALS: usize = 256;
+
+const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
+const PEM_END_PREFIX: &str = "-----END ";
+const PEM_DASHES: &str = "-----";
+
+const KNOWN_TOKEN_PREFIXES: &[&str] = &[
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "sk-ant-",
+    "sk-proj-",
+    "sk-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+];
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "client_secret",
+    "private_key",
+    "secret_key",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "authorization",
+    "x-api-key",
+];
+
+/// Redacts explicitly registered secret literals and generic credential patterns.
+///
+/// Custom [`fmt::Debug`] never exposes stored literal values (`CS-54`).
+#[derive(Clone, Default)]
+pub struct SecretRedactor {
+    literals: Vec<String>,
+}
+
+impl fmt::Debug for SecretRedactor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecretRedactor")
+            .field("literal_count", &self.literals.len())
+            .finish()
+    }
+}
+
+impl SecretRedactor {
+    /// Create a redactor applying generic credential pattern scrubbing only.
+    pub const fn new() -> Self {
+        Self {
+            literals: Vec::new(),
+        }
+    }
+
+    /// Register an exact secret literal (at least [`MIN_REDACTED_LITERAL_BYTES`] bytes) to scrub.
+    ///
+    /// Shorter values are ignored to avoid corrupting ordinary text, and the stored set is
+    /// bounded at [`MAX_REDACTED_LITERALS`] (`CS-37`). Literals are maintained longest-first so
+    /// overlapping secrets are never partially leaked.
+    pub fn with_literal(mut self, secret: impl Into<String>) -> Self {
+        let candidate = secret.into();
+        if candidate.len() >= MIN_REDACTED_LITERAL_BYTES
+            && self.literals.len() < MAX_REDACTED_LITERALS
+            && !self.literals.iter().any(|existing| existing == &candidate)
+        {
+            self.literals.push(candidate);
+            self.literals
+                .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        }
+        self
+    }
+
+    /// Return how many explicit literal rules are registered.
+    pub fn literal_count(&self) -> usize {
+        self.literals.len()
+    }
+
+    /// Redact all registered secret literals and generic credential patterns from `input`.
+    pub fn redact(&self, input: &str) -> String {
+        if self.literals.is_empty() {
+            return scrub_generic_secret_patterns(input);
+        }
+        let mut after_literals = String::with_capacity(input.len());
+        let mut index = 0usize;
+        let mut active_end: Option<usize> = None;
+
+        while index < input.len() {
+            let Some(tail) = input.get(index..) else {
+                break;
+            };
+            if let Some(matched) = self
+                .literals
+                .iter()
+                .find(|literal| tail.starts_with(literal.as_str()))
+            {
+                let end = index.saturating_add(matched.len());
+                active_end = Some(active_end.map_or(end, |previous| previous.max(end)));
+            }
+            let Some(scalar) = tail.chars().next() else {
+                break;
+            };
+            let next_index = index.saturating_add(scalar.len_utf8());
+            match active_end {
+                Some(end) => {
+                    if next_index >= end {
+                        after_literals.push_str(REDACTED_MARKER);
+                        active_end = None;
+                    }
+                }
+                None => after_literals.push(scalar),
+            }
+            index = next_index;
+        }
+        if active_end.is_some() {
+            after_literals.push_str(REDACTED_MARKER);
+        }
+
+        scrub_generic_secret_patterns(&after_literals)
+    }
+
+    /// Strip terminal control sequences (`CSI`/`OSC`/`APC`/bidi) and redact secrets from `input`.
+    pub fn sanitize_and_redact(&self, input: &str) -> String {
+        let sanitized = sanitize_terminal_text(input);
+        self.redact(&sanitized)
+    }
+}
+
+/// Scrub PEM private key blocks, `Bearer`/`Basic` auth values, URL userinfo passwords,
+/// sensitive `key=value` / `key: value` assignments, and well-known API/cloud token prefixes.
+pub fn scrub_generic_secret_patterns(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let Some(tail) = input.get(index..) else {
+            break;
+        };
+
+        if let Some(consumed) = match_pem_private_key(tail) {
+            output.push_str(REDACTED_MARKER);
+            index = index.saturating_add(consumed);
+            continue;
+        }
+
+        if let Some((prefix_len, secret_len)) =
+            match_auth_scheme(tail, is_token_boundary(input, index))
+        {
+            if let Some(prefix) = tail.get(..prefix_len) {
+                output.push_str(prefix);
+            }
+            output.push_str(REDACTED_MARKER);
+            index = index.saturating_add(prefix_len).saturating_add(secret_len);
+            continue;
+        }
+
+        if let Some((prefix_len, secret_len)) = match_url_userinfo(tail) {
+            if let Some(prefix) = tail.get(..prefix_len) {
+                output.push_str(prefix);
+            }
+            output.push_str(REDACTED_MARKER);
+            index = index.saturating_add(prefix_len).saturating_add(secret_len);
+            continue;
+        }
+
+        if is_token_boundary(input, index) {
+            if let Some(token_len) = match_known_token_prefix(tail) {
+                output.push_str(REDACTED_MARKER);
+                index = index.saturating_add(token_len);
+                continue;
+            }
+
+            if let Some((prefix_len, secret_len)) = match_sensitive_assignment(tail) {
+                if let Some(prefix) = tail.get(..prefix_len) {
+                    output.push_str(prefix);
+                }
+                output.push_str(REDACTED_MARKER);
+                index = index.saturating_add(prefix_len).saturating_add(secret_len);
+                continue;
+            }
+        }
+
+        let Some(scalar) = tail.chars().next() else {
+            break;
+        };
+        output.push(scalar);
+        index = index.saturating_add(scalar.len_utf8());
+    }
+
+    output
+}
+
+fn is_token_boundary(input: &str, byte_index: usize) -> bool {
+    if byte_index == 0 {
+        return true;
+    }
+    let Some(before) = input.get(..byte_index) else {
+        return true;
+    };
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|prev| !prev.is_ascii_alphanumeric() && prev != '_' && prev != '-')
+}
+
+fn match_pem_private_key(tail: &str) -> Option<usize> {
+    if !tail.starts_with(PEM_BEGIN_PREFIX) {
+        return None;
+    }
+    let after_begin = tail.get(PEM_BEGIN_PREFIX.len()..)?;
+    let label_end = after_begin.find(PEM_DASHES)?;
+    let label = after_begin.get(..label_end)?;
+    if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+        return None;
+    }
+    let body_start = PEM_BEGIN_PREFIX
+        .len()
+        .saturating_add(label_end)
+        .saturating_add(PEM_DASHES.len());
+    let remainder = tail.get(body_start..)?;
+    if let Some(end_pos) = remainder.find(PEM_END_PREFIX) {
+        let after_end = remainder.get(end_pos.saturating_add(PEM_END_PREFIX.len())..)?;
+        if let Some(end_dash) = after_end.find(PEM_DASHES) {
+            return Some(
+                body_start
+                    .saturating_add(end_pos)
+                    .saturating_add(PEM_END_PREFIX.len())
+                    .saturating_add(end_dash)
+                    .saturating_add(PEM_DASHES.len()),
+            );
+        }
+    }
+    // Truncated private key block: scrub to end of input fail-closed.
+    Some(tail.len())
+}
+
+fn match_auth_scheme(tail: &str, at_boundary: bool) -> Option<(usize, usize)> {
+    if !at_boundary {
+        return None;
+    }
+    for scheme in ["Bearer", "Basic"] {
+        let Some(head) = tail.get(..scheme.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(scheme) {
+            continue;
+        }
+        let after_scheme = tail.get(scheme.len()..)?;
+        let ws_len = after_scheme
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        if ws_len == 0 {
+            continue;
+        }
+        let value_start = scheme.len().saturating_add(ws_len);
+        let value_tail = tail.get(value_start..)?;
+        let secret_len = scan_secret_value(value_tail);
+        if secret_len >= 6 {
+            return Some((value_start, secret_len));
+        }
+    }
+    None
+}
+
+fn match_url_userinfo(tail: &str) -> Option<(usize, usize)> {
+    let scheme_end = if tail
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if tail
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else {
+        return None;
+    };
+    let authority_tail = tail.get(scheme_end..)?;
+    let authority_len = authority_tail
+        .bytes()
+        .take_while(|byte| {
+            !matches!(
+                byte,
+                b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+            )
+        })
+        .count();
+    let authority = authority_tail.get(..authority_len)?;
+    let at_pos = authority.rfind('@')?;
+    let userinfo = authority.get(..at_pos)?;
+    let colon_pos = userinfo.find(':')?;
+    let password = userinfo.get(colon_pos.saturating_add(1)..)?;
+    if password.is_empty() {
+        return None;
+    }
+    let prefix_len = scheme_end.saturating_add(colon_pos).saturating_add(1);
+    Some((prefix_len, password.len()))
+}
+
+fn match_known_token_prefix(tail: &str) -> Option<usize> {
+    for prefix in KNOWN_TOKEN_PREFIXES {
+        if !tail.starts_with(prefix) {
+            continue;
+        }
+        let token_len = scan_secret_value(tail);
+        if token_len >= prefix.len().saturating_add(8) {
+            return Some(token_len);
+        }
+    }
+    None
+}
+
+fn match_sensitive_assignment(tail: &str) -> Option<(usize, usize)> {
+    for key in SENSITIVE_KEYS {
+        let Some(head) = tail.get(..key.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let after_key = tail.get(key.len()..)?;
+        let mut cursor = key.len();
+        // Skip optional closing quote around JSON key like `"api_key": "..."`.
+        if after_key.starts_with('"') || after_key.starts_with('\'') {
+            cursor = cursor.saturating_add(1);
+        }
+        let sep_tail = tail.get(cursor..)?;
+        let pre_ws = sep_tail
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        cursor = cursor.saturating_add(pre_ws);
+        let sep_byte = tail.as_bytes().get(cursor).copied()?;
+        if sep_byte != b'=' && sep_byte != b':' {
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+        let post_tail = tail.get(cursor..)?;
+        let post_ws = post_tail
+            .bytes()
+            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+            .count();
+        cursor = cursor.saturating_add(post_ws);
+        let value_tail = tail.get(cursor..)?;
+        if value_tail.starts_with(REDACTED_MARKER) {
+            return None;
+        }
+        // Preserve an optional HTTP auth scheme (`Authorization: Bearer <token>`) and redact the
+        // credential token that follows instead of redacting the scheme keyword alone.
+        for scheme in ["Bearer", "Basic", "Token", "Digest", "ApiKey"] {
+            if let Some(scheme_head) = value_tail.get(..scheme.len()) {
+                if scheme_head.eq_ignore_ascii_case(scheme) {
+                    if let Some(after_scheme) = value_tail.get(scheme.len()..) {
+                        let ws_len = after_scheme
+                            .bytes()
+                            .take_while(|byte| *byte == b' ' || *byte == b'\t')
+                            .count();
+                        if ws_len > 0 {
+                            cursor = cursor.saturating_add(scheme.len()).saturating_add(ws_len);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let value_tail = tail.get(cursor..)?;
+        if value_tail.starts_with(REDACTED_MARKER) {
+            return None;
+        }
+        let first_quote = value_tail
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|byte| *byte == b'"' || *byte == b'\'');
+        let (quote_offset, secret_len) = if let Some(quote) = first_quote {
+            let inner = value_tail.get(1..)?;
+            let inner_len = inner
+                .bytes()
+                .take_while(|byte| *byte != quote && *byte != b'\n' && *byte != b'\r')
+                .count();
+            (1usize, inner_len)
+        } else {
+            (0usize, scan_secret_value(value_tail))
+        };
+        if secret_len >= 4 {
+            return Some((cursor.saturating_add(quote_offset), secret_len));
+        }
+    }
+    None
+}
+
+fn scan_secret_value(value_tail: &str) -> usize {
+    value_tail
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~' | b':')
+        })
+        .count()
+}
+
+/// Truncate `text` to at most `max_bytes` on a UTF-8 character boundary.
+///
+/// If truncation occurs and `max_bytes >= 3`, appends `"..."` while still respecting `max_bytes`.
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    if max_bytes == 0 {
+        return (String::new(), true);
+    }
+    let ellipsis = if max_bytes >= 3 { "..." } else { "" };
+    let budget = max_bytes.saturating_sub(ellipsis.len());
+    let mut end = 0usize;
+    for (byte_idx, scalar) in text.char_indices() {
+        let next = byte_idx.saturating_add(scalar.len_utf8());
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let prefix = text.get(..end).unwrap_or("");
+    let mut truncated = String::with_capacity(prefix.len().saturating_add(ellipsis.len()));
+    truncated.push_str(prefix);
+    truncated.push_str(ellipsis);
+    (truncated, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redactor_debug_hides_registered_secret_literals() {
+        let redactor = SecretRedactor::new().with_literal("super-secret-value-999");
+        let debug_text = format!("{redactor:?}");
+        assert!(!debug_text.contains("super-secret-value-999"));
+        assert!(debug_text.contains("literal_count: 1"));
+    }
+
+    #[test]
+    fn redactor_scrubs_literals_auth_tokens_pem_and_url_userinfo() {
+        let redactor = SecretRedactor::new().with_literal("my-custom-api-secret");
+        let sample = concat!(
+            "literal=my-custom-api-secret ",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig ",
+            "Authorization:\tBasic\tdXNlcjpwYXNzMTIzNDU= ",
+            "token=ghp_1234567890abcdef123456 ",
+            "url=https://alice:topsecretpass@example.com/api ",
+            "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0B\n-----END PRIVATE KEY-----"
+        );
+        let redacted = redactor.redact(sample);
+        assert!(!redacted.contains("my-custom-api-secret"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("dXNlcjpwYXNzMTIzNDU="));
+        assert!(!redacted.contains("ghp_1234567890abcdef123456"));
+        assert!(!redacted.contains("topsecretpass"));
+        assert!(!redacted.contains("MIIBVQIBADANBgkqhkiG9w0B"));
+        assert!(redacted.contains("https://alice:[REDACTED]@example.com/api"));
+    }
+
+    #[test]
+    fn sanitize_and_redact_removes_ansi_and_bidi_controls() {
+        let redactor = SecretRedactor::new();
+        let dirty = "\x1b[31merror\x1b[0m \u{202E}api_key=sk-1234567890abcdef";
+        let cleaned = redactor.sanitize_and_redact(dirty);
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains("sk-1234567890abcdef"));
+        assert!(cleaned.contains(REDACTED_MARKER));
+    }
+}
