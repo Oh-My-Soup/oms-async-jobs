@@ -250,10 +250,6 @@ impl Scheduler {
 
         let now = self.now_unix_ms();
         let next_fire_at_unix_ms = input.trigger.initial_fire_at_unix_ms(now)?;
-        let id = match input.id {
-            Some(explicit) => explicit,
-            None => self.generate_schedule_id(input.origin, now)?,
-        };
         let scrubbed_expression_label = self
             .config
             .redactor
@@ -263,29 +259,47 @@ impl Scheduler {
             MAX_SCHEDULE_EXPRESSION_LABEL_BYTES,
         );
 
-        let record = ScheduledPromptRecord {
-            id,
-            session_id: input.session_id,
-            status: ScheduleStatus::Active,
-            origin: input.origin,
-            delivery_mode: input.delivery_mode,
-            label: cleaned_label,
-            prompt: cleaned_prompt,
-            trigger: input.trigger,
-            expression_label,
-            max_iterations: input.max_iterations,
-            run_count: 0,
-            missed_runs_coalesced: 0,
-            created_at_unix_ms: now,
-            updated_at_unix_ms: now,
-            next_fire_at_unix_ms,
-            last_fired_at_unix_ms: None,
-            last_error: None,
-        };
-
-        self.store.insert(record.clone())?;
-        self.bump_mutation();
-        Ok(record)
+        let auto_generate_id = input.id.is_none();
+        let mut explicit_id = input.id;
+        for _attempt in 0..16u32 {
+            let id = match explicit_id.take() {
+                Some(explicit) => explicit,
+                None => self.generate_schedule_id(input.origin, now)?,
+            };
+            let record = ScheduledPromptRecord {
+                id,
+                session_id: input.session_id,
+                status: ScheduleStatus::Active,
+                origin: input.origin,
+                delivery_mode: input.delivery_mode,
+                label: cleaned_label.clone(),
+                prompt: cleaned_prompt.clone(),
+                trigger: input.trigger.clone(),
+                expression_label: expression_label.clone(),
+                max_iterations: input.max_iterations,
+                run_count: 0,
+                missed_runs_coalesced: 0,
+                created_at_unix_ms: now,
+                updated_at_unix_ms: now,
+                next_fire_at_unix_ms,
+                last_fired_at_unix_ms: None,
+                last_error: None,
+            };
+            match self
+                .store
+                .insert_with_session_limit(record.clone(), self.config.max_schedules_per_session)
+            {
+                Ok(()) => {
+                    self.bump_mutation();
+                    return Ok(record);
+                }
+                Err(AsyncJobsError::AlreadyExists(_)) if auto_generate_id => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(AsyncJobsError::CapacityExceeded(
+            "failed to persist unique auto-generated schedule id".to_owned(),
+        ))
     }
 
     /// List persisted schedules for `session_id` (optionally including completed/cancelled rows).
@@ -536,7 +550,10 @@ impl Scheduler {
             if let Some(unsent) = claimed.get(start_idx..) {
                 let rollback_now = self.now_unix_ms();
                 for item in unsent {
-                    if self.store.restore_unclaimed(&item.previous, rollback_now)? {
+                    if self
+                        .store
+                        .restore_claimed_if_unchanged(item, rollback_now)?
+                    {
                         report.deferred_busy.push(item.previous.id.clone());
                     }
                 }

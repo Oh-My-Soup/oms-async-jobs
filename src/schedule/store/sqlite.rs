@@ -29,7 +29,7 @@ use crate::{
         ScheduleOrigin, ScheduleStatus, ScheduledPromptRecord, TriggerKind,
         store::{
             MAX_STORED_SCHEDULES, ScheduleStore, compute_claimed_transition,
-            compute_coalesce_update,
+            compute_coalesce_update, prepare_trusted_store_dir,
         },
     },
 };
@@ -64,27 +64,20 @@ impl SqliteScheduleStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AsyncJobsError> {
         let path = path.as_ref();
         let parent_dir = resolve_sqlite_parent_dir(path);
-        private::create_dir_all(parent_dir).map_err(|error| {
-            AsyncJobsError::Storage(format!(
-                "failed to create schedule sqlite directory `{}`: {error}",
-                parent_dir.display()
-            ))
-        })?;
-        private::check_owner_only(parent_dir).map_err(|error| {
-            AsyncJobsError::Storage(format!(
-                "untrusted schedule sqlite directory `{}`: {error}",
-                parent_dir.display()
-            ))
-        })?;
-        prepare_private_sqlite_file(path)?;
+        prepare_trusted_store_dir(parent_dir)?;
 
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(sqlite_err)?;
+        let conn = {
+            let _create_guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            prepare_private_sqlite_file_locked(path)?;
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(sqlite_err)?
+        };
 
         configure_and_init(&conn, true)?;
         harden_sqlite_sidecars(path)?;
@@ -112,6 +105,66 @@ impl SqliteScheduleStore {
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert_checked(
+        &self,
+        record: &ScheduledPromptRecord,
+        max_live_for_session: Option<usize>,
+    ) -> Result<(), AsyncJobsError> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        if let Some(session_limit) = max_live_for_session {
+            let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
+            let live: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM scheduled_prompts
+                     WHERE session_id = ?1 AND status IN ('active', 'paused')",
+                    params![sid_i64],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let live_usize = usize::try_from(live).unwrap_or(usize::MAX);
+            if live_usize >= session_limit {
+                return Err(AsyncJobsError::CapacityExceeded(format!(
+                    "scheduled prompt limit reached ({live_usize}/{session_limit}); cancel one first"
+                )));
+            }
+        }
+
+        let total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM scheduled_prompts", [], |row| {
+                row.get(0)
+            })
+            .map_err(sqlite_err)?;
+        let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
+        if total_usize >= MAX_STORED_SCHEDULES {
+            return Err(AsyncJobsError::CapacityExceeded(format!(
+                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
+            )));
+        }
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM scheduled_prompts WHERE id = ?1",
+                params![record.id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if exists.is_some() {
+            return Err(AsyncJobsError::AlreadyExists(format!(
+                "schedule `{}` already exists",
+                record.id
+            )));
+        }
+
+        insert_record_tx(&tx, record)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
     }
 }
 
@@ -179,41 +232,15 @@ impl ScheduleStore for SqliteScheduleStore {
     }
 
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
-        let mut conn = self.lock_conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
+        self.insert_checked(&record, None)
+    }
 
-        let total: i64 = tx
-            .query_row("SELECT COUNT(*) FROM scheduled_prompts", [], |row| {
-                row.get(0)
-            })
-            .map_err(sqlite_err)?;
-        let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
-        if total_usize >= MAX_STORED_SCHEDULES {
-            return Err(AsyncJobsError::CapacityExceeded(format!(
-                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
-            )));
-        }
-
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM scheduled_prompts WHERE id = ?1",
-                params![record.id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        if exists.is_some() {
-            return Err(AsyncJobsError::AlreadyExists(format!(
-                "schedule `{}` already exists",
-                record.id
-            )));
-        }
-
-        insert_record_tx(&tx, &record)?;
-        tx.commit().map_err(sqlite_err)?;
-        Ok(())
+    fn insert_with_session_limit(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: usize,
+    ) -> Result<(), AsyncJobsError> {
+        self.insert_checked(&record, Some(max_live_for_session))
     }
 
     fn update(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
@@ -300,6 +327,42 @@ impl ScheduleStore for SqliteScheduleStore {
         }
 
         let mut restored = previous.clone();
+        restored.updated_at_unix_ms = now_unix_ms;
+        let _rows = update_record_tx(&tx, &restored)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(true)
+    }
+
+    fn restore_claimed_if_unchanged(
+        &self,
+        claimed: &ClaimedSchedule,
+        now_unix_ms: u64,
+    ) -> Result<bool, AsyncJobsError> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let current = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, session_id, status, origin, delivery_mode, label, prompt,
+                            trigger_json, expression_label, max_iterations, run_count,
+                            missed_runs_coalesced, created_at_unix_ms, updated_at_unix_ms,
+                            next_fire_at_unix_ms, last_fired_at_unix_ms, last_error
+                     FROM scheduled_prompts
+                     WHERE id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            collect_rows(&mut stmt, params![claimed.claimed.id.as_str()])?
+                .into_iter()
+                .next()
+        };
+        if current.as_ref() != Some(&claimed.claimed) {
+            return Ok(false);
+        }
+
+        let mut restored = claimed.previous.clone();
         restored.updated_at_unix_ms = now_unix_ms;
         let _rows = update_record_tx(&tx, &restored)?;
         tx.commit().map_err(sqlite_err)?;
@@ -657,8 +720,7 @@ fn check_optional_regular_sqlite_path(path: &Path, label: &str) -> Result<bool, 
     }
 }
 
-fn prepare_private_sqlite_file(path: &Path) -> Result<(), AsyncJobsError> {
-    let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+fn prepare_private_sqlite_file_locked(path: &Path) -> Result<(), AsyncJobsError> {
     let _existing = check_optional_regular_sqlite_path(path, "schedule sqlite database")?;
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let sidecar = sidecar_path(path, suffix);
@@ -696,13 +758,25 @@ fn harden_sqlite_sidecars(path: &Path) -> Result<(), AsyncJobsError> {
     })?;
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let sidecar = sidecar_path(path, suffix);
-        if check_optional_regular_sqlite_path(&sidecar, "schedule sqlite sidecar")? {
-            private::restrict_existing(&sidecar).map_err(|error| {
-                AsyncJobsError::Storage(format!(
+        harden_sqlite_sidecar_with(&sidecar, private::restrict_existing)?;
+    }
+    Ok(())
+}
+
+fn harden_sqlite_sidecar_with<F>(sidecar: &Path, restrict_fn: F) -> Result<(), AsyncJobsError>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    if check_optional_regular_sqlite_path(sidecar, "schedule sqlite sidecar")? {
+        match restrict_fn(sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AsyncJobsError::Storage(format!(
                     "failed to enforce 0600 on schedule sqlite sidecar `{}`: {error}",
                     sidecar.display()
-                ))
-            })?;
+                )));
+            }
         }
     }
     Ok(())
@@ -810,5 +884,29 @@ mod tests {
             resolve_sqlite_parent_dir(Path::new("nested/schedules.sqlite3")),
             Path::new("nested")
         );
+    }
+
+    #[test]
+    fn sidecar_hardening_ignores_transient_not_found_while_failing_on_permission_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sidecar = dir.path().join("schedules.sqlite3-journal");
+        fs::write(&sidecar, b"hot-journal").unwrap();
+
+        harden_sqlite_sidecar_with(&sidecar, |_| {
+            Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                "unlinked concurrently",
+            ))
+        })
+        .unwrap();
+
+        let perm_err = harden_sqlite_sidecar_with(&sidecar, |_| {
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "foreign owner",
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(perm_err, AsyncJobsError::Storage(_)));
     }
 }

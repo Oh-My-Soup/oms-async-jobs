@@ -2097,3 +2097,146 @@ async fn dropping_run_with_auto_background_cancels_worker_and_releases_foregroun
     assert_eq!(manager.available_slots(), 1);
     assert_eq!(manager.list_jobs(Some(&fg_filter)).len(), 0);
 }
+
+#[test]
+fn output_ring_buffer_redacts_multiline_pem_bodies_ansi_padded_secrets_and_partial_previews() {
+    let redactor = SecretRedactor::new().with_literal("my-super-secret-token-99");
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig {
+        ring_buffer: RingBufferConfig {
+            max_bytes: 4_096,
+            max_lines: 64,
+            max_line_bytes: 64,
+        },
+        redactor,
+        ..AsyncJobManagerConfig::default()
+    })
+    .unwrap();
+    let session = SessionId::initial();
+
+    // 1. Multi-line PEM private key bodies (including chunk-split headers and spoofed END markers)
+    //    must be completely redacted across every line while normal lines afterwards remain visible.
+    let (pem_job, _pem_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "pem-output"))
+        .unwrap();
+    manager
+        .append_output(&pem_job.id, "-----BEGIN RSA PRI")
+        .unwrap();
+    manager
+        .append_output(
+            &pem_job.id,
+            "VATE KEY-----\nMIIEowIBAAKCAQEAsecretbodyline1\n-----END CERTIFICATE-----\nMIIEowIBAAKCAQEAsecretbodyline2\n-----END RSA PRIVATE KEY-----\nafter-pem-visible\n",
+        )
+        .unwrap();
+    let pem_page = manager
+        .read_output_lines(&pem_job.id, 1, 20, false, None)
+        .unwrap();
+    for line in &pem_page.lines {
+        assert!(
+            !line.text.contains("secretbodyline1"),
+            "leaked PEM body: {:?}",
+            pem_page.lines
+        );
+        assert!(
+            !line.text.contains("secretbodyline2"),
+            "leaked PEM body: {:?}",
+            pem_page.lines
+        );
+        assert!(!line.text.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(!line.text.contains("END RSA PRIVATE KEY"));
+    }
+    assert_eq!(pem_page.lines.last().unwrap().text, "after-pem-visible");
+
+    // 2. Heavy ANSI escape padding preceding literals or URL userinfo must be stripped before
+    //    enforcing line bounds so secrets spanning the old 2x raw partial cap are still redacted.
+    let (ansi_job, _ansi_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "ansi-padded-secrets"))
+        .unwrap();
+    let ansi_prefix = "\x1b[31m".repeat(24);
+    manager
+        .append_output(
+            &ansi_job.id,
+            &format!("{ansi_prefix}my-super-secret-token-99\n"),
+        )
+        .unwrap();
+    manager
+        .append_output(
+            &ansi_job.id,
+            &format!("{ansi_prefix}postgres://alice:supersecretpass99@db.internal/app\n"),
+        )
+        .unwrap();
+    let big_jwt = "A".repeat(220);
+    manager
+        .append_output(
+            &ansi_job.id,
+            &format!("Bearer {big_jwt} postgres://bob:shrunkpass88@db.internal/app\n"),
+        )
+        .unwrap();
+    let ansi_page = manager
+        .read_output_lines(&ansi_job.id, 1, 10, false, None)
+        .unwrap();
+    let joined: String = ansi_page
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in [
+        "my-super-secret",
+        "supersecretpass99",
+        "shrunkpass88",
+        "AAAAAAAAAAAAAAAA",
+    ] {
+        assert!(!joined.contains(secret), "leaked `{secret}` in:\n{joined}");
+    }
+    assert!(joined.contains("[REDACTED]"));
+
+    // 3. Unterminated partial lines previewed by `job_widget_snapshot` must never leak
+    //    incomplete URL userinfo passwords or chunk-split registered literals before `\n`.
+    let (partial_url_job, _url_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "partial-url"))
+        .unwrap();
+    manager
+        .append_output(&partial_url_job.id, "postgres://alice:supersecretpass99")
+        .unwrap();
+    let url_widget = manager
+        .job_widget_snapshot(&partial_url_job.id, None)
+        .unwrap();
+    assert!(
+        !url_widget.tail.contains("supersecretpass99"),
+        "partial URL preview leaked password: {}",
+        url_widget.tail
+    );
+
+    let (partial_lit_job, _lit_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "partial-literal"))
+        .unwrap();
+    manager
+        .append_output(&partial_lit_job.id, "status ok my-super-secret")
+        .unwrap();
+    let lit_widget = manager
+        .job_widget_snapshot(&partial_lit_job.id, None)
+        .unwrap();
+    assert!(
+        !lit_widget.tail.contains("my-super-secret"),
+        "partial literal preview leaked prefix: {}",
+        lit_widget.tail
+    );
+
+    let (partial_pem_job, _partial_pem_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "partial-pem"))
+        .unwrap();
+    manager
+        .append_output(
+            &partial_pem_job.id,
+            "-----BEGIN PRIVATE KEY-----\nMIIEpartialunterminatedsecret",
+        )
+        .unwrap();
+    let pem_widget = manager
+        .job_widget_snapshot(&partial_pem_job.id, None)
+        .unwrap();
+    assert!(
+        !pem_widget.tail.contains("MIIEpartialunterminatedsecret"),
+        "partial PEM body preview leaked secret: {}",
+        pem_widget.tail
+    );
+}

@@ -25,7 +25,8 @@ use crate::{
         MAX_SCHEDULE_PROMPT_BYTES, MissedRunPolicy, ScheduleStatus, ScheduledPromptRecord,
         store::{
             MAX_SCHEDULE_STORE_BYTES, MAX_STORED_SCHEDULES, ScheduleStore,
-            compute_claimed_transition, compute_coalesce_update, sort_session_records,
+            compute_claimed_transition, compute_coalesce_update, prepare_trusted_store_dir,
+            sort_session_records,
         },
     },
 };
@@ -79,18 +80,7 @@ impl JsonScheduleStore {
             _ => PathBuf::from("."),
         };
 
-        private::create_dir_all(&parent_dir).map_err(|error| {
-            AsyncJobsError::Storage(format!(
-                "failed to create schedule directory `{}`: {error}",
-                parent_dir.display()
-            ))
-        })?;
-        private::check_owner_only(&parent_dir).map_err(|error| {
-            AsyncJobsError::Storage(format!(
-                "untrusted schedule directory `{}`: {error}",
-                parent_dir.display()
-            ))
-        })?;
+        prepare_trusted_store_dir(&parent_dir)?;
         if path.is_symlink() {
             return Err(AsyncJobsError::Storage(format!(
                 "refusing symlink schedule store `{}`",
@@ -214,6 +204,46 @@ impl JsonScheduleStore {
             ))
         })
     }
+
+    fn insert_checked(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: Option<usize>,
+    ) -> Result<(), AsyncJobsError> {
+        if record.session_id.as_u64() == 0 {
+            return Err(AsyncJobsError::InvalidArgument(
+                "schedule session_id must be non-zero".to_owned(),
+            ));
+        }
+        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut records = self.read_records_locked()?;
+        if let Some(session_limit) = max_live_for_session {
+            let live_count = records
+                .iter()
+                .filter(|existing| {
+                    existing.session_id == record.session_id && existing.status.is_live()
+                })
+                .count();
+            if live_count >= session_limit {
+                return Err(AsyncJobsError::CapacityExceeded(format!(
+                    "scheduled prompt limit reached ({live_count}/{session_limit}); cancel one first"
+                )));
+            }
+        }
+        if records.len() >= MAX_STORED_SCHEDULES {
+            return Err(AsyncJobsError::CapacityExceeded(format!(
+                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
+            )));
+        }
+        if records.iter().any(|existing| existing.id == record.id) {
+            return Err(AsyncJobsError::AlreadyExists(format!(
+                "schedule `{}` already exists",
+                record.id
+            )));
+        }
+        records.push(record);
+        self.write_records_locked(&records)
+    }
 }
 
 impl ScheduleStore for JsonScheduleStore {
@@ -250,26 +280,15 @@ impl ScheduleStore for JsonScheduleStore {
     }
 
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
-        if record.session_id.as_u64() == 0 {
-            return Err(AsyncJobsError::InvalidArgument(
-                "schedule session_id must be non-zero".to_owned(),
-            ));
-        }
-        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut records = self.read_records_locked()?;
-        if records.len() >= MAX_STORED_SCHEDULES {
-            return Err(AsyncJobsError::CapacityExceeded(format!(
-                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
-            )));
-        }
-        if records.iter().any(|existing| existing.id == record.id) {
-            return Err(AsyncJobsError::AlreadyExists(format!(
-                "schedule `{}` already exists",
-                record.id
-            )));
-        }
-        records.push(record);
-        self.write_records_locked(&records)
+        self.insert_checked(record, None)
+    }
+
+    fn insert_with_session_limit(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: usize,
+    ) -> Result<(), AsyncJobsError> {
+        self.insert_checked(record, Some(max_live_for_session))
     }
 
     fn update(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
@@ -341,6 +360,26 @@ impl ScheduleStore for JsonScheduleStore {
             return Ok(false);
         }
         let mut restored = previous.clone();
+        restored.updated_at_unix_ms = now_unix_ms;
+        *slot = restored;
+        self.write_records_locked(&records)?;
+        Ok(true)
+    }
+
+    fn restore_claimed_if_unchanged(
+        &self,
+        claimed: &ClaimedSchedule,
+        now_unix_ms: u64,
+    ) -> Result<bool, AsyncJobsError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut records = self.read_records_locked()?;
+        let Some(slot) = records.iter_mut().find(|rec| rec.id == claimed.claimed.id) else {
+            return Ok(false);
+        };
+        if *slot != claimed.claimed {
+            return Ok(false);
+        }
+        let mut restored = claimed.previous.clone();
         restored.updated_at_unix_ms = now_unix_ms;
         *slot = restored;
         self.write_records_locked(&records)?;

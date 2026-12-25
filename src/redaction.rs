@@ -125,6 +125,131 @@ impl SecretRedactor {
         self.literals.len()
     }
 
+    pub(crate) fn max_literal_len(&self) -> usize {
+        self.literals.first().map_or(0, String::len)
+    }
+
+    pub(crate) fn ends_with_literal_prefix(&self, text: &str) -> bool {
+        self.longest_trailing_literal_prefix_len(text) > 0
+    }
+
+    fn longest_trailing_literal_prefix_len(&self, text: &str) -> usize {
+        if self.literals.is_empty() || text.is_empty() {
+            return 0;
+        }
+        let max_check = self.max_literal_len().saturating_sub(1);
+        if max_check == 0 {
+            return 0;
+        }
+        let mut best = 0usize;
+        for literal in &self.literals {
+            let limit = text.len().min(literal.len().saturating_sub(1));
+            for (byte_idx, _) in text.char_indices() {
+                let suffix_len = text.len().saturating_sub(byte_idx);
+                if suffix_len == 0 || suffix_len > limit || suffix_len <= best {
+                    continue;
+                }
+                if let Some(suffix) = text.get(byte_idx..) {
+                    if literal.starts_with(suffix) {
+                        best = suffix_len;
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Redact a single already-sanitized streaming line while maintaining cross-line PEM private
+    /// key block state (`in_pem_private_key`).
+    pub(crate) fn redact_streaming_line(
+        &self,
+        sanitized: &str,
+        in_pem_private_key: &mut bool,
+    ) -> String {
+        if !*in_pem_private_key && !sanitized.contains(PEM_BEGIN_PREFIX) {
+            return self.redact(sanitized);
+        }
+
+        let mut output = String::with_capacity(sanitized.len());
+        let mut remaining = sanitized;
+
+        loop {
+            if *in_pem_private_key {
+                if let Some(end_after) = find_pem_private_key_end(remaining) {
+                    output.push_str(REDACTED_MARKER);
+                    *in_pem_private_key = false;
+                    remaining = remaining.get(end_after..).unwrap_or("");
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                output.push_str(REDACTED_MARKER);
+                break;
+            }
+
+            if let Some((begin_start, body_start)) = find_pem_private_key_begin(remaining) {
+                let prefix = remaining.get(..begin_start).unwrap_or("");
+                if !prefix.is_empty() {
+                    output.push_str(&self.redact(prefix));
+                }
+                let after_begin = remaining.get(body_start..).unwrap_or("");
+                if let Some(end_after) = find_pem_private_key_end(after_begin) {
+                    output.push_str(REDACTED_MARKER);
+                    let resume = body_start.saturating_add(end_after);
+                    remaining = remaining.get(resume..).unwrap_or("");
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                output.push_str(REDACTED_MARKER);
+                *in_pem_private_key = true;
+                break;
+            }
+
+            if !remaining.is_empty() {
+                output.push_str(&self.redact(remaining));
+            }
+            break;
+        }
+
+        output
+    }
+
+    /// Redact an unterminated partial line preview fail-closed: applies streaming PEM state,
+    /// scrubs incomplete trailing URL userinfo / auth / token / assignment / PEM prefixes, and
+    /// holds back any trailing suffix that matches a prefix of a registered secret literal.
+    pub(crate) fn redact_partial_preview(
+        &self,
+        sanitized_partial: &str,
+        in_pem_private_key: bool,
+    ) -> String {
+        let mut pem_state = in_pem_private_key;
+        let mut preview = self.redact_streaming_line(sanitized_partial, &mut pem_state);
+        if pem_state {
+            return preview;
+        }
+
+        preview = scrub_unterminated_url_userinfo(&preview);
+        preview = scrub_unterminated_trailing_secret_patterns(&preview);
+
+        let pem_prefix_trim = trailing_pem_begin_prefix_len(&preview);
+        if pem_prefix_trim > 0 {
+            let keep = preview.len().saturating_sub(pem_prefix_trim);
+            preview.truncate(keep);
+        }
+
+        let literal_holdback = self.longest_trailing_literal_prefix_len(&preview);
+        if literal_holdback > 0 {
+            let keep = preview.len().saturating_sub(literal_holdback);
+            preview.truncate(keep);
+        }
+
+        preview
+    }
+
     /// Redact all registered secret literals and generic credential patterns from `input`.
     pub fn redact(&self, input: &str) -> String {
         if self.literals.is_empty() {
@@ -288,34 +413,227 @@ fn is_sensitive_key_boundary(input: &str, byte_index: usize) -> bool {
 }
 
 fn match_pem_private_key(tail: &str) -> Option<usize> {
-    if !tail.starts_with(PEM_BEGIN_PREFIX) {
+    let (begin_start, body_start) = find_pem_private_key_begin(tail)?;
+    if begin_start != 0 {
         return None;
     }
-    let after_begin = tail.get(PEM_BEGIN_PREFIX.len()..)?;
-    let label_end = after_begin.find(PEM_DASHES)?;
-    let label = after_begin.get(..label_end)?;
-    if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
-        return None;
-    }
-    let body_start = PEM_BEGIN_PREFIX
-        .len()
-        .saturating_add(label_end)
-        .saturating_add(PEM_DASHES.len());
     let remainder = tail.get(body_start..)?;
-    if let Some(end_pos) = remainder.find(PEM_END_PREFIX) {
-        let after_end = remainder.get(end_pos.saturating_add(PEM_END_PREFIX.len())..)?;
-        if let Some(end_dash) = after_end.find(PEM_DASHES) {
-            return Some(
-                body_start
-                    .saturating_add(end_pos)
-                    .saturating_add(PEM_END_PREFIX.len())
-                    .saturating_add(end_dash)
-                    .saturating_add(PEM_DASHES.len()),
-            );
-        }
+    if let Some(end_after) = find_pem_private_key_end(remainder) {
+        return Some(body_start.saturating_add(end_after));
     }
     // Truncated private key block: scrub to end of input fail-closed.
     Some(tail.len())
+}
+
+fn find_pem_private_key_begin(text: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel) = text.get(search_from..)?.find(PEM_BEGIN_PREFIX) {
+        let start = search_from.saturating_add(rel);
+        let after_begin_start = start.saturating_add(PEM_BEGIN_PREFIX.len());
+        let after_begin = text.get(after_begin_start..)?;
+        if let Some(label_end) = after_begin.find(PEM_DASHES) {
+            let label = after_begin.get(..label_end)?;
+            if !label.contains('\n')
+                && !label.contains('\r')
+                && label.to_ascii_uppercase().contains("PRIVATE KEY")
+            {
+                let body_start = after_begin_start
+                    .saturating_add(label_end)
+                    .saturating_add(PEM_DASHES.len());
+                return Some((start, body_start));
+            }
+        }
+        search_from = after_begin_start;
+    }
+    None
+}
+
+fn find_pem_private_key_end(text: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = text.get(search_from..)?.find(PEM_END_PREFIX) {
+        let start = search_from.saturating_add(rel);
+        let after_end_start = start.saturating_add(PEM_END_PREFIX.len());
+        let after_end = text.get(after_end_start..)?;
+        if let Some(label_end) = after_end.find(PEM_DASHES) {
+            let label = after_end.get(..label_end)?;
+            if !label.contains('\n')
+                && !label.contains('\r')
+                && label.to_ascii_uppercase().contains("PRIVATE KEY")
+            {
+                return Some(
+                    after_end_start
+                        .saturating_add(label_end)
+                        .saturating_add(PEM_DASHES.len()),
+                );
+            }
+        }
+        search_from = after_end_start;
+    }
+    None
+}
+
+fn trailing_pem_begin_prefix_len(text: &str) -> usize {
+    if let Some(idx) = text.rfind(PEM_BEGIN_PREFIX) {
+        let tail = text.get(idx..).unwrap_or("");
+        if !tail.contains('\n')
+            && !tail
+                .get(PEM_BEGIN_PREFIX.len()..)
+                .is_some_and(|rest| rest.contains(PEM_DASHES))
+        {
+            return tail.len();
+        }
+    }
+    for prefix_len in (5..PEM_BEGIN_PREFIX.len()).rev() {
+        if let Some(prefix) = PEM_BEGIN_PREFIX.get(..prefix_len) {
+            if text.ends_with(prefix) {
+                return prefix_len;
+            }
+        }
+    }
+    0
+}
+
+fn scrub_unterminated_url_userinfo(text: &str) -> String {
+    let Some(scheme_sep_pos) = text.rfind("://") else {
+        return text.to_owned();
+    };
+    let authority_start = scheme_sep_pos.saturating_add(3);
+    let Some(authority) = text.get(authority_start..) else {
+        return text.to_owned();
+    };
+    let terminated = authority.bytes().any(|byte| {
+        matches!(
+            byte,
+            b'/' | b'?'
+                | b'#'
+                | b'@'
+                | b' '
+                | b'\t'
+                | b'\r'
+                | b'\n'
+                | b'"'
+                | b'\''
+                | b','
+                | b';'
+                | b')'
+                | b']'
+                | b'}'
+                | b'<'
+                | b'>'
+        )
+    });
+    if terminated {
+        return text.to_owned();
+    }
+    let Some(colon_pos) = authority.find(':') else {
+        return text.to_owned();
+    };
+    let password = authority.get(colon_pos.saturating_add(1)..).unwrap_or("");
+    if password.is_empty() || password == REDACTED_MARKER {
+        return text.to_owned();
+    }
+    let keep_end = authority_start.saturating_add(colon_pos).saturating_add(1);
+    let mut out = String::with_capacity(keep_end.saturating_add(REDACTED_MARKER.len()));
+    out.push_str(text.get(..keep_end).unwrap_or(""));
+    out.push_str(REDACTED_MARKER);
+    out
+}
+
+fn scrub_unterminated_trailing_secret_patterns(text: &str) -> String {
+    let Some(tail_start) = text
+        .rfind(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '{' | '[' | '('))
+        .map(|idx| idx.saturating_add(1))
+        .or(Some(0))
+    else {
+        return text.to_owned();
+    };
+    let tail = text.get(tail_start..).unwrap_or("");
+
+    // Trailing short known token prefix (e.g. `sk-proj-ab` before remaining bytes arrive).
+    for prefix in KNOWN_TOKEN_PREFIXES {
+        if tail.starts_with(prefix) && !tail.starts_with(REDACTED_MARKER) {
+            let mut out = String::with_capacity(tail_start.saturating_add(REDACTED_MARKER.len()));
+            out.push_str(text.get(..tail_start).unwrap_or(""));
+            out.push_str(REDACTED_MARKER);
+            return out;
+        }
+    }
+
+    // Trailing short sensitive assignment (e.g. `api_key=ab` before remaining bytes arrive).
+    for (rel_idx, _) in tail.char_indices() {
+        let candidate = tail.get(rel_idx..).unwrap_or("");
+        let abs_idx = tail_start.saturating_add(rel_idx);
+        if !is_sensitive_key_boundary(text, abs_idx) {
+            continue;
+        }
+        for key in SENSITIVE_KEYS {
+            if candidate
+                .get(..key.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(key))
+            {
+                let mut cursor = key.len();
+                if candidate
+                    .get(cursor..)
+                    .is_some_and(|rest| rest.starts_with('"') || rest.starts_with('\''))
+                {
+                    cursor = cursor.saturating_add(1);
+                }
+                let sep_tail = candidate.get(cursor..).unwrap_or("");
+                let pre_ws = sep_tail
+                    .bytes()
+                    .take_while(|byte| *byte == b' ' || *byte == b'\t')
+                    .count();
+                cursor = cursor.saturating_add(pre_ws);
+                if matches!(candidate.as_bytes().get(cursor), Some(b'=' | b':')) {
+                    cursor = cursor.saturating_add(1);
+                    let post_ws = candidate
+                        .get(cursor..)
+                        .unwrap_or("")
+                        .bytes()
+                        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+                        .count();
+                    cursor = cursor.saturating_add(post_ws);
+                    let val = candidate.get(cursor..).unwrap_or("");
+                    if !val.is_empty() && !val.starts_with(REDACTED_MARKER) {
+                        let quote_off = usize::from(val.starts_with('"') || val.starts_with('\''));
+                        let val_inner = val.get(quote_off..).unwrap_or("");
+                        if !val_inner.is_empty() && !val_inner.starts_with(REDACTED_MARKER) {
+                            let keep = abs_idx.saturating_add(cursor).saturating_add(quote_off);
+                            let mut out =
+                                String::with_capacity(keep.saturating_add(REDACTED_MARKER.len()));
+                            out.push_str(text.get(..keep).unwrap_or(""));
+                            out.push_str(REDACTED_MARKER);
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Trailing short `Bearer <short>` / `Basic <short>` at end of line.
+    let trimmed_before = text
+        .get(..tail_start)
+        .unwrap_or("")
+        .trim_end_matches([' ', '\t']);
+    for scheme in ["Bearer", "Basic"] {
+        if let Some(prefix_start) = trimmed_before.len().checked_sub(scheme.len()) {
+            let maybe_scheme = trimmed_before.get(prefix_start..).unwrap_or("");
+            if maybe_scheme.eq_ignore_ascii_case(scheme)
+                && is_token_boundary(trimmed_before, prefix_start)
+                && !tail.is_empty()
+                && !tail.starts_with(REDACTED_MARKER)
+            {
+                let mut out =
+                    String::with_capacity(tail_start.saturating_add(REDACTED_MARKER.len()));
+                out.push_str(text.get(..tail_start).unwrap_or(""));
+                out.push_str(REDACTED_MARKER);
+                return out;
+            }
+        }
+    }
+
+    text.to_owned()
 }
 
 fn match_auth_scheme(tail: &str, at_boundary: bool) -> Option<(usize, usize)> {

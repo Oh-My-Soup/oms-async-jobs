@@ -1135,3 +1135,348 @@ fn scheduler_persists_redacted_prefixed_env_and_database_url_secrets() {
     }
     assert!(raw_on_disk.contains("postgres://admin:[REDACTED]@db.internal:5432/app"));
 }
+
+#[tokio::test]
+async fn scheduler_busy_rollback_uses_cas_to_avoid_resurrecting_completed_or_updated_rows() {
+    struct GatedBusyHost {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        first_call: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ScheduleDeliveryHost for GatedBusyHost {
+        async fn deliver(
+            &self,
+            _record: &ScheduledPromptRecord,
+            _prompt_text: String,
+        ) -> Result<DeliveryOutcome, AsyncJobsError> {
+            if self.first_call.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(DeliveryOutcome::Busy)
+            } else {
+                Ok(DeliveryOutcome::Delivered)
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let stores: Vec<(&str, Arc<dyn ScheduleStore>)> = vec![
+        ("in_memory", Arc::new(InMemoryScheduleStore::new())),
+        (
+            "json",
+            Arc::new(JsonScheduleStore::open(dir.path().join("cas.json")).unwrap()),
+        ),
+        (
+            "sqlite",
+            Arc::new(SqliteScheduleStore::open(dir.path().join("cas.sqlite3")).unwrap()),
+        ),
+    ];
+
+    for (label, store) in stores {
+        let base_ms = parse_rfc3339_utc_ms("2026-12-03T00:00:00Z").unwrap();
+        let clock = Arc::new(FixedClock::new(base_ms));
+        let scheduler = Arc::new(
+            Scheduler::with_clock(
+                Arc::clone(&store),
+                SchedulerConfig::default(),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+            )
+            .unwrap(),
+        );
+        let session = SessionId::initial();
+
+        // Case 1: Recurring schedule with max_iterations = 2.
+        // poll #1 claims run 1 at +10s and suspends; poll #2 claims run 2 at +20s -> Completed.
+        // poll #1 then returns Busy: CAS must NOT resurrect Completed back to Active!
+        let rec = scheduler
+            .create(CreateScheduleInput {
+                session_id: session,
+                id: None,
+                origin: ScheduleOrigin::Schedule,
+                delivery_mode: ScheduleDeliveryMode::FollowUp,
+                label: Some(format!("cas-complete-{label}")),
+                prompt: "check".to_owned(),
+                trigger: TriggerKind::Interval {
+                    interval_ms: 10_000,
+                },
+                expression_label: "every 10s".to_owned(),
+                max_iterations: Some(MaxIterations::new(2).unwrap()),
+            })
+            .unwrap();
+
+        let host = Arc::new(GatedBusyHost {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            first_call: AtomicBool::new(true),
+        });
+        clock.advance_ms(10_000);
+        let sched_first = Arc::clone(&scheduler);
+        let host_first = Arc::clone(&host);
+        let poll1 =
+            tokio::spawn(async move { sched_first.poll_due(session, host_first.as_ref()).await });
+
+        host.entered.notified().await;
+        // Advance clock to second due slot and run poll #2 to completion.
+        clock.advance_ms(10_000);
+        let poll2_report = scheduler.poll_due(session, host.as_ref()).await.unwrap();
+        assert_eq!(poll2_report.delivered, vec![rec.id.clone()]);
+        let after_poll2 = scheduler.get(session, &rec.id).unwrap().unwrap();
+        assert_eq!(after_poll2.status, ScheduleStatus::Completed);
+        assert_eq!(after_poll2.run_count, 2);
+
+        // Release poll #1 which returns Busy -> CAS rollback must decline to overwrite Completed.
+        host.release.notify_one();
+        let poll1_report = poll1.await.unwrap().unwrap();
+        assert!(
+            poll1_report.deferred_busy.is_empty(),
+            "[{label}] stale Busy rollback must not resurrect Completed schedule"
+        );
+        let final_rec = scheduler.get(session, &rec.id).unwrap().unwrap();
+        assert_eq!(final_rec.status, ScheduleStatus::Completed);
+        assert_eq!(final_rec.run_count, 2);
+        assert_eq!(final_rec.next_fire_at_unix_ms, None);
+
+        // Case 2: Concurrent pause + resume during delivery must not be clobbered by Busy rollback.
+        let rec2 = scheduler
+            .create(CreateScheduleInput {
+                session_id: session,
+                id: None,
+                origin: ScheduleOrigin::Schedule,
+                delivery_mode: ScheduleDeliveryMode::FollowUp,
+                label: Some(format!("cas-pause-resume-{label}")),
+                prompt: "check2".to_owned(),
+                trigger: TriggerKind::Interval {
+                    interval_ms: 10_000,
+                },
+                expression_label: "every 10s".to_owned(),
+                max_iterations: None,
+            })
+            .unwrap();
+        let host2 = Arc::new(GatedBusyHost {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            first_call: AtomicBool::new(true),
+        });
+        clock.advance_ms(10_000);
+        let sched_pr = Arc::clone(&scheduler);
+        let host_pr = Arc::clone(&host2);
+        let poll_pr =
+            tokio::spawn(async move { sched_pr.poll_due(session, host_pr.as_ref()).await });
+
+        host2.entered.notified().await;
+        clock.advance_ms(3_000);
+        assert!(
+            scheduler
+                .pause(session, rec2.id.as_str())
+                .unwrap()
+                .is_some()
+        );
+        clock.advance_ms(2_000);
+        let resumed = scheduler
+            .resume(session, rec2.id.as_str())
+            .unwrap()
+            .unwrap();
+        host2.release.notify_one();
+        let pr_report = poll_pr.await.unwrap().unwrap();
+        assert_eq!(pr_report.deferred_busy.len(), 0);
+        let after_pr = scheduler.get(session, &rec2.id).unwrap().unwrap();
+        assert_eq!(after_pr.run_count, 1);
+        assert_eq!(
+            after_pr.next_fire_at_unix_ms, resumed.next_fire_at_unix_ms,
+            "[{label}] stale Busy rollback clobbered pause+resume"
+        );
+
+        // Case 3: Normal uncontested one-shot Busy rollback still restores Active (run_count=0).
+        let oneshot = scheduler
+            .create(CreateScheduleInput {
+                session_id: session,
+                id: None,
+                origin: ScheduleOrigin::Schedule,
+                delivery_mode: ScheduleDeliveryMode::FollowUp,
+                label: Some(format!("cas-oneshot-busy-{label}")),
+                prompt: "one-shot".to_owned(),
+                trigger: TriggerKind::OneShot {
+                    fire_at_unix_ms: clock.now_unix_ms() + 1_000,
+                },
+                expression_label: "in 1s".to_owned(),
+                max_iterations: None,
+            })
+            .unwrap();
+        clock.advance_ms(1_000);
+        let busy_host = RecordingHost {
+            busy: AtomicBool::new(true),
+            ..RecordingHost::default()
+        };
+        let oneshot_report = scheduler.poll_due(session, &busy_host).await.unwrap();
+        assert_eq!(oneshot_report.deferred_busy, vec![oneshot.id.clone()]);
+        let restored = scheduler.get(session, &oneshot.id).unwrap().unwrap();
+        assert_eq!(restored.status, ScheduleStatus::Active);
+        assert_eq!(restored.run_count, 0);
+    }
+}
+
+#[test]
+fn scheduler_create_enforces_per_session_limit_atomically_under_concurrency() {
+    let dir = TempDir::new().unwrap();
+    let sqlite_path = dir.path().join("concurrent-limit.sqlite3");
+    let json_path = dir.path().join("concurrent-limit.json");
+
+    let stores: Vec<(&str, Arc<dyn ScheduleStore>)> = vec![
+        ("in_memory", Arc::new(InMemoryScheduleStore::new())),
+        (
+            "json",
+            Arc::new(JsonScheduleStore::open(&json_path).unwrap()),
+        ),
+        (
+            "sqlite",
+            Arc::new(SqliteScheduleStore::open(&sqlite_path).unwrap()),
+        ),
+    ];
+
+    for (label, store) in stores {
+        let now_ms = parse_rfc3339_utc_ms("2026-12-03T01:00:00Z").unwrap();
+        let clock = Arc::new(FixedClock::new(now_ms));
+        let scheduler = Arc::new(
+            Scheduler::with_clock(
+                store,
+                SchedulerConfig {
+                    max_schedules_per_session: 3,
+                    ..SchedulerConfig::default()
+                },
+                clock,
+            )
+            .unwrap(),
+        );
+        let session = SessionId::initial();
+        let barrier = Arc::new(std::sync::Barrier::new(10));
+        let mut handles = Vec::new();
+        for idx in 0..10usize {
+            let sched = Arc::clone(&scheduler);
+            let gate = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                gate.wait();
+                sched.create(CreateScheduleInput {
+                    session_id: session,
+                    id: None,
+                    origin: ScheduleOrigin::Schedule,
+                    delivery_mode: ScheduleDeliveryMode::FollowUp,
+                    label: Some(format!("worker-{idx}")),
+                    prompt: format!("concurrent task {idx}"),
+                    trigger: TriggerKind::OneShot {
+                        fire_at_unix_ms: now_ms + 60_000,
+                    },
+                    expression_label: "in 1m".to_owned(),
+                    max_iterations: None,
+                })
+            }));
+        }
+
+        let mut succeeded = 0usize;
+        let mut capacity_errors = 0usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(_) => succeeded += 1,
+                Err(AsyncJobsError::CapacityExceeded(_)) => capacity_errors += 1,
+                Err(other) => panic!("[{label}] unexpected error: {other}"),
+            }
+        }
+        assert_eq!(succeeded, 3, "[{label}] expected exact session cap");
+        assert_eq!(capacity_errors, 7, "[{label}] expected 7 capacity errors");
+        assert_eq!(scheduler.list(session, false).unwrap().len(), 3);
+    }
+
+    // Distinct SqliteScheduleStore connections (simulating separate processes) also enforce the cap.
+    let multi_path = dir.path().join("multiprocess-limit.sqlite3");
+    let _init = SqliteScheduleStore::open(&multi_path).unwrap();
+    let now_ms = parse_rfc3339_utc_ms("2026-12-03T02:00:00Z").unwrap();
+    let session = SessionId::initial();
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let mut handles = Vec::new();
+    for idx in 0..6usize {
+        let path = multi_path.clone();
+        let gate = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let store: Arc<dyn ScheduleStore> = Arc::new(SqliteScheduleStore::open(&path).unwrap());
+            let clock = Arc::new(FixedClock::new(now_ms));
+            let sched = Scheduler::with_clock(
+                store,
+                SchedulerConfig {
+                    max_schedules_per_session: 2,
+                    ..SchedulerConfig::default()
+                },
+                clock,
+            )
+            .unwrap();
+            gate.wait();
+            sched.create(CreateScheduleInput {
+                session_id: session,
+                id: Some(ScheduleId::new(format!("proc-sched-{idx}")).unwrap()),
+                origin: ScheduleOrigin::Schedule,
+                delivery_mode: ScheduleDeliveryMode::FollowUp,
+                label: None,
+                prompt: format!("proc task {idx}"),
+                trigger: TriggerKind::OneShot {
+                    fire_at_unix_ms: now_ms + 60_000,
+                },
+                expression_label: "in 1m".to_owned(),
+                max_iterations: None,
+            })
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut cap_count = 0usize;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Ok(_) => ok_count += 1,
+            Err(AsyncJobsError::CapacityExceeded(_)) => cap_count += 1,
+            Err(other) => panic!("unexpected multi-connection error: {other}"),
+        }
+    }
+    assert_eq!(ok_count, 2);
+    assert_eq!(cap_count, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn schedule_stores_reject_symlink_ancestors_and_narrow_group_writable_parent_dirs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = TempDir::new().unwrap();
+    let real_root = dir.path().join("real-root");
+    std::fs::create_dir(&real_root).unwrap();
+    let sym_grandparent = dir.path().join("sym-grandparent");
+    std::os::unix::fs::symlink(&real_root, &sym_grandparent).unwrap();
+
+    // Both JSON and SQLite stores must reject ancestor symlinks without creating nested dirs.
+    assert!(JsonScheduleStore::open(sym_grandparent.join("nested/schedules.json")).is_err());
+    assert!(SqliteScheduleStore::open(sym_grandparent.join("nested/schedules.sqlite3")).is_err());
+    assert!(
+        !real_root.join("nested").exists(),
+        "rejected symlink-ancestor open must not create subdirectories inside target"
+    );
+
+    // Group-writable existing parent directory (`0o775`) must have group-write stripped (`0o755`).
+    let group_dir = dir.path().join("group-writable-parent");
+    std::fs::create_dir(&group_dir).unwrap();
+    std::fs::set_permissions(&group_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let _json = JsonScheduleStore::open(group_dir.join("schedules.json")).unwrap();
+    let mode_after_json = std::fs::symlink_metadata(&group_dir).unwrap().mode() & 0o777;
+    assert_eq!(
+        mode_after_json & 0o022,
+        0,
+        "group/other write bits must be stripped on JsonScheduleStore parent: {mode_after_json:o}"
+    );
+
+    let group_dir_sql = dir.path().join("group-writable-sqlite");
+    std::fs::create_dir(&group_dir_sql).unwrap();
+    std::fs::set_permissions(&group_dir_sql, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let _sql = SqliteScheduleStore::open(group_dir_sql.join("schedules.sqlite3")).unwrap();
+    let mode_after_sql = std::fs::symlink_metadata(&group_dir_sql).unwrap().mode() & 0o777;
+    assert_eq!(
+        mode_after_sql & 0o022,
+        0,
+        "group/other write bits must be stripped on SqliteScheduleStore parent: {mode_after_sql:o}"
+    );
+}

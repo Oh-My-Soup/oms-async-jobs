@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use oms_sdk::is_bidi_control;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -133,13 +134,47 @@ pub struct OutputLinesPage {
     pub stats: OutputBufferStats,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AnsiFilterState {
+    #[default]
+    Normal,
+    Esc,
+    Csi,
+    StringSeq {
+        allow_bel: bool,
+        saw_esc: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct PartialLineState {
+    redacted_prefix: String,
+    raw_tail: String,
+    clipped: bool,
+    ansi_state: AnsiFilterState,
+    pending_cr: bool,
+    in_pem_private_key: bool,
+}
+
+impl PartialLineState {
+    fn has_content(&self) -> bool {
+        !self.raw_tail.is_empty() || !self.redacted_prefix.is_empty()
+    }
+
+    fn reset_for_cr(&mut self) {
+        self.redacted_prefix.clear();
+        self.raw_tail.clear();
+        self.clipped = false;
+        self.ansi_state = AnsiFilterState::Normal;
+    }
+}
+
 /// Strictly bounded UTF-8 ring buffer for cross-turn async job output (`CS-37`).
 #[derive(Debug, Clone)]
 pub struct BoundedOutputRingBuffer {
     config: RingBufferConfig,
     lines: VecDeque<OutputLine>,
-    partial_line: String,
-    partial_clipped: bool,
+    partial: PartialLineState,
     retained_bytes: usize,
     total_bytes_received: u64,
     total_lines: u64,
@@ -156,8 +191,7 @@ impl BoundedOutputRingBuffer {
         Ok(Self {
             config: validated,
             lines: VecDeque::new(),
-            partial_line: String::new(),
-            partial_clipped: false,
+            partial: PartialLineState::default(),
             retained_bytes: 0,
             total_bytes_received: 0,
             total_lines: 0,
@@ -190,13 +224,14 @@ impl BoundedOutputRingBuffer {
         let mut remaining = chunk;
         while let Some(newline_pos) = remaining.find('\n') {
             let segment = remaining.get(..newline_pos).unwrap_or("");
-            self.append_to_partial(segment);
+            self.append_to_partial(segment, redactor);
+            self.partial.pending_cr = false;
             self.commit_partial_line(now_unix_ms, redactor);
             let next_start = newline_pos.saturating_add(1);
             remaining = remaining.get(next_start..).unwrap_or("");
         }
         if !remaining.is_empty() {
-            self.append_to_partial(remaining);
+            self.append_to_partial(remaining, redactor);
         }
     }
 
@@ -205,7 +240,7 @@ impl BoundedOutputRingBuffer {
         if self.closed {
             return;
         }
-        if !self.partial_line.is_empty() {
+        if self.partial.has_content() {
             self.commit_partial_line(now_unix_ms, redactor);
         }
         self.closed = true;
@@ -223,7 +258,7 @@ impl BoundedOutputRingBuffer {
             evicted_lines: self.evicted_lines,
             retained_bytes: self.retained_bytes,
             total_bytes_received: self.total_bytes_received,
-            has_partial_line: !self.closed && !self.partial_line.is_empty(),
+            has_partial_line: !self.closed && self.partial.has_content(),
             closed: self.closed,
             binary_detected: self.binary_detected,
             last_output_unix_ms: self.last_output_unix_ms,
@@ -272,7 +307,7 @@ impl BoundedOutputRingBuffer {
         self.read_lines(1, max_lines, true).lines
     }
 
-    /// Return the latest non-blank complete line (or sanitized pending partial preview).
+    /// Return the latest non-blank complete line (or fail-closed redacted partial preview).
     pub fn latest_non_blank_line(&self, redactor: &SecretRedactor) -> Option<String> {
         if self.binary_detected {
             return None;
@@ -283,9 +318,16 @@ impl BoundedOutputRingBuffer {
                 return Some(trimmed.to_owned());
             }
         }
-        if !self.partial_line.is_empty() {
-            let normalized = normalize_line_text(&self.partial_line, redactor);
-            let trimmed = normalized.trim();
+        if self.partial.has_content() {
+            let mut combined = self.partial.redacted_prefix.clone();
+            if !self.partial.raw_tail.is_empty() {
+                let tail_preview = redactor.redact_partial_preview(
+                    &self.partial.raw_tail,
+                    self.partial.in_pem_private_key,
+                );
+                combined.push_str(&format_line_whitespace(&tail_preview));
+            }
+            let trimmed = combined.trim();
             if !trimmed.is_empty() {
                 let (clipped, _) = truncate_utf8_bytes(trimmed, self.config.max_line_bytes);
                 return Some(clipped);
@@ -294,63 +336,190 @@ impl BoundedOutputRingBuffer {
         None
     }
 
-    fn append_to_partial(&mut self, segment: &str) {
-        // Keep raw partial buffer bounded to at most 2x `max_line_bytes` (for ANSI/CR folding) so
-        // an unbounded newline-free stream cannot exhaust heap memory (`CS-37`).
-        let partial_cap = self
-            .config
+    fn partial_cap(&self, redactor: &SecretRedactor) -> usize {
+        self.config
             .max_line_bytes
             .saturating_mul(2)
-            .max(self.config.max_line_bytes);
-
-        if let Some(cr_pos) = segment.rfind('\r') {
-            // Bare `\r` before `\n` (progress bar overwrite): keep what follows the final `\r`,
-            // except when `\r` is strictly the trailing `\r` of `\r\n`.
-            let after_cr = segment.get(cr_pos.saturating_add(1)..).unwrap_or("");
-            if !after_cr.is_empty() {
-                self.partial_line.clear();
-                self.partial_clipped = false;
-                let (clipped, was_clipped) = truncate_utf8_bytes(after_cr, partial_cap);
-                self.partial_line.push_str(&clipped);
-                self.partial_clipped = was_clipped;
-                return;
-            }
-            let before_cr = segment.get(..cr_pos).unwrap_or("");
-            if let Some(inner_cr) = before_cr.rfind('\r') {
-                let after_inner = before_cr.get(inner_cr.saturating_add(1)..).unwrap_or("");
-                self.partial_line.clear();
-                self.partial_clipped = false;
-                let (clipped, was_clipped) = truncate_utf8_bytes(after_inner, partial_cap);
-                self.partial_line.push_str(&clipped);
-                self.partial_clipped = was_clipped;
-                return;
-            }
-            self.push_partial_bounded(before_cr, partial_cap);
-            return;
-        }
-        self.push_partial_bounded(segment, partial_cap);
+            .max(
+                self.config
+                    .max_line_bytes
+                    .saturating_add(redactor.max_literal_len())
+                    .saturating_add(256),
+            )
+            .min(MAX_SINGLE_LINE_BYTES.saturating_mul(2))
     }
 
-    fn push_partial_bounded(&mut self, text: &str, partial_cap: usize) {
-        if self.partial_line.len() >= partial_cap {
-            self.partial_clipped = true;
+    fn append_to_partial(&mut self, segment: &str, redactor: &SecretRedactor) {
+        let partial_cap = self.partial_cap(redactor);
+        for ch in segment.chars() {
+            if ch == '\r' {
+                self.partial.pending_cr = true;
+                continue;
+            }
+            if self.partial.pending_cr {
+                self.partial.pending_cr = false;
+                self.partial.reset_for_cr();
+            }
+            self.push_sanitized_char(ch, partial_cap, redactor);
+        }
+    }
+
+    fn push_sanitized_char(&mut self, ch: char, partial_cap: usize, redactor: &SecretRedactor) {
+        let emitted = match self.partial.ansi_state {
+            AnsiFilterState::Normal => match ch {
+                '\x1b' => {
+                    self.partial.ansi_state = AnsiFilterState::Esc;
+                    None
+                }
+                '\u{009B}' => {
+                    self.partial.ansi_state = AnsiFilterState::Csi;
+                    None
+                }
+                '\u{009D}' => {
+                    self.partial.ansi_state = AnsiFilterState::StringSeq {
+                        allow_bel: true,
+                        saw_esc: false,
+                    };
+                    None
+                }
+                '\u{009F}' | '\u{0090}' | '\u{009E}' | '\u{0098}' => {
+                    self.partial.ansi_state = AnsiFilterState::StringSeq {
+                        allow_bel: false,
+                        saw_esc: false,
+                    };
+                    None
+                }
+                '\t' => Some('\t'),
+                control if is_bidi_control(control) || control.is_control() => None,
+                safe => Some(safe),
+            },
+            AnsiFilterState::Esc => match ch {
+                '[' => {
+                    self.partial.ansi_state = AnsiFilterState::Csi;
+                    None
+                }
+                ']' => {
+                    self.partial.ansi_state = AnsiFilterState::StringSeq {
+                        allow_bel: true,
+                        saw_esc: false,
+                    };
+                    None
+                }
+                '_' | 'P' | '^' | 'X' => {
+                    self.partial.ansi_state = AnsiFilterState::StringSeq {
+                        allow_bel: false,
+                        saw_esc: false,
+                    };
+                    None
+                }
+                ' '..='~' => {
+                    self.partial.ansi_state = AnsiFilterState::Normal;
+                    None
+                }
+                other => {
+                    self.partial.ansi_state = AnsiFilterState::Normal;
+                    if other == '\t' {
+                        Some('\t')
+                    } else if is_bidi_control(other) || other.is_control() {
+                        None
+                    } else {
+                        Some(other)
+                    }
+                }
+            },
+            AnsiFilterState::Csi => {
+                if ('@'..='~').contains(&ch) {
+                    self.partial.ansi_state = AnsiFilterState::Normal;
+                }
+                None
+            }
+            AnsiFilterState::StringSeq { allow_bel, saw_esc } => {
+                if saw_esc {
+                    if ch == '\\' || (allow_bel && ch == '\x07') || ch == '\u{009C}' {
+                        self.partial.ansi_state = AnsiFilterState::Normal;
+                    } else if ch != '\x1b' {
+                        self.partial.ansi_state = AnsiFilterState::StringSeq {
+                            allow_bel,
+                            saw_esc: false,
+                        };
+                    }
+                } else if (allow_bel && ch == '\x07') || ch == '\u{009C}' {
+                    self.partial.ansi_state = AnsiFilterState::Normal;
+                } else if ch == '\x1b' {
+                    self.partial.ansi_state = AnsiFilterState::StringSeq {
+                        allow_bel,
+                        saw_esc: true,
+                    };
+                }
+                None
+            }
+        };
+
+        let Some(safe_ch) = emitted else {
+            return;
+        };
+        if self.partial.clipped {
             return;
         }
-        let remaining_budget = partial_cap.saturating_sub(self.partial_line.len());
-        if text.len() <= remaining_budget {
-            self.partial_line.push_str(text);
-        } else {
-            let (piece, _) = truncate_utf8_bytes(text, remaining_budget);
-            self.partial_line.push_str(&piece);
-            self.partial_clipped = true;
+        self.partial.raw_tail.push(safe_ch);
+        if self.partial.raw_tail.len() > partial_cap {
+            self.compact_partial_line(redactor);
         }
+    }
+
+    fn compact_partial_line(&mut self, redactor: &SecretRedactor) {
+        let min_tail = redactor.max_literal_len().max(64);
+        let max_split = self.partial.raw_tail.len().saturating_sub(min_tail);
+        if let Some(split_idx) =
+            find_safe_compaction_split(&self.partial.raw_tail, max_split, redactor)
+        {
+            let prefix = self.partial.raw_tail.get(..split_idx).unwrap_or("");
+            let redacted =
+                redactor.redact_streaming_line(prefix, &mut self.partial.in_pem_private_key);
+            self.partial
+                .redacted_prefix
+                .push_str(&format_line_whitespace(&redacted));
+            self.partial.raw_tail.drain(..split_idx);
+            if self.partial.redacted_prefix.len() >= self.config.max_line_bytes {
+                let keep_budget = self.config.max_line_bytes.saturating_add(1);
+                let (bounded, _) = truncate_utf8_bytes(&self.partial.redacted_prefix, keep_budget);
+                self.partial.redacted_prefix = bounded;
+                self.partial.raw_tail.clear();
+                self.partial.clipped = true;
+            }
+            return;
+        }
+
+        // Single giant token exceeding `partial_cap`: redact fail-closed and lock clipped prefix.
+        let mut pem_check = self.partial.in_pem_private_key;
+        let _ = redactor.redact_streaming_line(&self.partial.raw_tail, &mut pem_check);
+        let redacted = redactor
+            .redact_partial_preview(&self.partial.raw_tail, self.partial.in_pem_private_key);
+        self.partial.in_pem_private_key = pem_check;
+        self.partial
+            .redacted_prefix
+            .push_str(&format_line_whitespace(&redacted));
+        let keep_budget = self.config.max_line_bytes.saturating_add(1);
+        let (bounded, _) = truncate_utf8_bytes(&self.partial.redacted_prefix, keep_budget);
+        self.partial.redacted_prefix = bounded;
+        self.partial.raw_tail.clear();
+        self.partial.clipped = true;
     }
 
     fn commit_partial_line(&mut self, now_unix_ms: u64, redactor: &SecretRedactor) {
-        let raw = std::mem::take(&mut self.partial_line);
-        let was_partial_clipped = std::mem::replace(&mut self.partial_clipped, false);
-        let normalized = normalize_line_text(&raw, redactor);
-        let (text, was_line_clipped) = truncate_utf8_bytes(&normalized, self.config.max_line_bytes);
+        let mut combined = std::mem::take(&mut self.partial.redacted_prefix);
+        let raw_tail = std::mem::take(&mut self.partial.raw_tail);
+        let was_partial_clipped = std::mem::replace(&mut self.partial.clipped, false);
+        self.partial.ansi_state = AnsiFilterState::Normal;
+        self.partial.pending_cr = false;
+
+        if !raw_tail.is_empty() || combined.is_empty() {
+            let redacted_tail =
+                redactor.redact_streaming_line(&raw_tail, &mut self.partial.in_pem_private_key);
+            combined.push_str(&format_line_whitespace(&redacted_tail));
+        }
+
+        let (text, was_line_clipped) = truncate_utf8_bytes(&combined, self.config.max_line_bytes);
         let line_bytes = text.len();
 
         self.total_lines = self.total_lines.saturating_add(1);
@@ -376,9 +545,43 @@ impl BoundedOutputRingBuffer {
     }
 }
 
-fn normalize_line_text(raw: &str, redactor: &SecretRedactor) -> String {
-    let cleaned = redactor.sanitize_and_redact(raw);
+fn format_line_whitespace(cleaned: &str) -> String {
     cleaned.replace('\t', "    ").replace('\n', " ")
+}
+
+fn find_safe_compaction_split(
+    sanitized: &str,
+    max_split: usize,
+    redactor: &SecretRedactor,
+) -> Option<usize> {
+    if max_split == 0 {
+        return None;
+    }
+    let search_slice = sanitized.get(..max_split)?;
+    for (idx, ch) in search_slice.char_indices().rev() {
+        if idx == 0 || (ch != ' ' && ch != '\t') {
+            continue;
+        }
+        let prefix = sanitized.get(..idx).unwrap_or("");
+        let trimmed = prefix.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.ends_with([':', '=']) {
+            continue;
+        }
+        let last_word = trimmed.rsplit([' ', '\t']).next().unwrap_or("");
+        if last_word.eq_ignore_ascii_case("bearer")
+            || last_word.eq_ignore_ascii_case("basic")
+            || last_word.eq_ignore_ascii_case("token")
+            || last_word.eq_ignore_ascii_case("digest")
+            || last_word.eq_ignore_ascii_case("apikey")
+        {
+            continue;
+        }
+        if redactor.ends_with_literal_prefix(prefix) {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
 }
 
 /// Per-reader incremental output tail cursor tracker (`CS-37`).

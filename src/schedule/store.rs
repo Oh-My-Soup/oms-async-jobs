@@ -4,9 +4,15 @@
 mod json;
 mod sqlite;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use oms_contracts::SessionId;
+use oms_platform_user::private;
 
 pub use self::{
     json::{JSON_SCHEDULE_SCHEMA_VERSION, JsonScheduleStore},
@@ -45,6 +51,22 @@ pub trait ScheduleStore: Send + Sync {
     /// Persist a newly created schedule atomically (rejecting duplicate IDs).
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError>;
 
+    /// Persist a newly created schedule atomically while enforcing that the owning session has
+    /// strictly fewer than `max_live_for_session` live (`Active` + `Paused`) schedules (`CS-37`).
+    fn insert_with_session_limit(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: usize,
+    ) -> Result<(), AsyncJobsError> {
+        let live_count = self.list_for_session(record.session_id, false)?.len();
+        if live_count >= max_live_for_session {
+            return Err(AsyncJobsError::CapacityExceeded(format!(
+                "scheduled prompt limit reached ({live_count}/{max_live_for_session}); cancel one first"
+            )));
+        }
+        self.insert(record)
+    }
+
     /// Atomically replace an existing schedule by [`ScheduleId`].
     fn update(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError>;
 
@@ -68,6 +90,22 @@ pub trait ScheduleStore: Send + Sync {
         previous: &ScheduledPromptRecord,
         now_unix_ms: u64,
     ) -> Result<bool, AsyncJobsError>;
+
+    /// Compare-and-swap rollback of a claimed schedule when the delivery host reported `Busy`.
+    ///
+    /// Restores `claimed.previous` only if the currently persisted row still equals
+    /// `claimed.claimed`, preventing concurrent claims, completions, pauses/resumes, or
+    /// cancellations from being clobbered. Returns `true` if the pre-claim state was restored.
+    fn restore_claimed_if_unchanged(
+        &self,
+        claimed: &ClaimedSchedule,
+        now_unix_ms: u64,
+    ) -> Result<bool, AsyncJobsError> {
+        if self.get(&claimed.claimed.id)?.as_ref() != Some(&claimed.claimed) {
+            return Ok(false);
+        }
+        self.restore_unclaimed(&claimed.previous, now_unix_ms)
+    }
 
     /// Persist a redacted delivery error on `id`.
     fn record_delivery_error(
@@ -206,6 +244,136 @@ pub(crate) fn sort_session_records(records: &mut [ScheduledPromptRecord]) {
     });
 }
 
+/// Reject symbolic-link or non-directory ancestor paths, create missing subdirectories privately,
+/// and enforce owner-only trusted permissions (stripping group-write bits on Unix, `CS-34`).
+pub(crate) fn prepare_trusted_store_dir(parent_dir: &Path) -> Result<(), AsyncJobsError> {
+    reject_symlink_ancestors(parent_dir, true)?;
+
+    let mut acc = PathBuf::new();
+    let mut depth_after_root = 0usize;
+    let mut creating = false;
+    for component in parent_dir.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                acc.push(component.as_os_str());
+            }
+            Component::CurDir => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+            }
+            Component::ParentDir => {
+                acc.push("..");
+                depth_after_root = depth_after_root.saturating_add(1);
+                if creating || !check_ancestor_dir(&acc, depth_after_root, true)? {
+                    return Err(AsyncJobsError::Storage(format!(
+                        "missing parent traversal component in schedule directory `{}`",
+                        parent_dir.display()
+                    )));
+                }
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                depth_after_root = depth_after_root.saturating_add(1);
+                if !creating && !check_ancestor_dir(&acc, depth_after_root, true)? {
+                    creating = true;
+                }
+                if creating {
+                    private::create_trusted_dir(&acc).map_err(|error| {
+                        AsyncJobsError::Storage(format!(
+                            "failed to create trusted schedule directory `{}`: {error}",
+                            acc.display()
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+
+    private::create_trusted_dir(parent_dir).map_err(|error| {
+        AsyncJobsError::Storage(format!(
+            "untrusted schedule directory `{}`: {error}",
+            parent_dir.display()
+        ))
+    })?;
+    reject_symlink_ancestors(parent_dir, false)?;
+    Ok(())
+}
+
+pub(crate) fn reject_symlink_ancestors(
+    dir: &Path,
+    allow_missing_tail: bool,
+) -> Result<(), AsyncJobsError> {
+    let mut acc = PathBuf::new();
+    let mut depth_after_root = 0usize;
+    for component in dir.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                acc.push(component.as_os_str());
+            }
+            Component::CurDir => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+            }
+            Component::ParentDir => {
+                acc.push("..");
+                depth_after_root = depth_after_root.saturating_add(1);
+                if !check_ancestor_dir(&acc, depth_after_root, allow_missing_tail)? {
+                    return Ok(());
+                }
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                depth_after_root = depth_after_root.saturating_add(1);
+                if !check_ancestor_dir(&acc, depth_after_root, allow_missing_tail)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ancestor_dir(
+    path: &Path,
+    depth_after_root: usize,
+    allow_missing_tail: bool,
+) -> Result<bool, AsyncJobsError> {
+    #[cfg(target_os = "macos")]
+    if depth_after_root == 1
+        && (path == Path::new("/var") || path == Path::new("/tmp") || path == Path::new("/etc"))
+    {
+        return Ok(true);
+    }
+    let _ = depth_after_root;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if allow_missing_tail && error.kind() == ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(AsyncJobsError::Storage(format!(
+                "failed to inspect schedule directory ancestor `{}`: {error}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AsyncJobsError::Storage(format!(
+            "refusing symlink ancestor schedule directory `{}`",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(AsyncJobsError::Storage(format!(
+            "refusing non-directory ancestor schedule path `{}`",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 /// Thread-safe in-memory [`ScheduleStore`] for ephemeral sessions and deterministic tests.
 #[derive(Debug, Default)]
 pub struct InMemoryScheduleStore {
@@ -222,6 +390,45 @@ impl InMemoryScheduleStore {
 
     fn lock_records(&self) -> MutexGuard<'_, Vec<ScheduledPromptRecord>> {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert_checked(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: Option<usize>,
+    ) -> Result<(), AsyncJobsError> {
+        if record.session_id.as_u64() == 0 {
+            return Err(AsyncJobsError::InvalidArgument(
+                "schedule session_id must be non-zero".to_owned(),
+            ));
+        }
+        let mut records = self.lock_records();
+        if let Some(session_limit) = max_live_for_session {
+            let live_count = records
+                .iter()
+                .filter(|existing| {
+                    existing.session_id == record.session_id && existing.status.is_live()
+                })
+                .count();
+            if live_count >= session_limit {
+                return Err(AsyncJobsError::CapacityExceeded(format!(
+                    "scheduled prompt limit reached ({live_count}/{session_limit}); cancel one first"
+                )));
+            }
+        }
+        if records.len() >= MAX_STORED_SCHEDULES {
+            return Err(AsyncJobsError::CapacityExceeded(format!(
+                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
+            )));
+        }
+        if records.iter().any(|existing| existing.id == record.id) {
+            return Err(AsyncJobsError::AlreadyExists(format!(
+                "schedule `{}` already exists",
+                record.id
+            )));
+        }
+        records.push(record);
+        Ok(())
     }
 }
 
@@ -258,25 +465,15 @@ impl ScheduleStore for InMemoryScheduleStore {
     }
 
     fn insert(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
-        if record.session_id.as_u64() == 0 {
-            return Err(AsyncJobsError::InvalidArgument(
-                "schedule session_id must be non-zero".to_owned(),
-            ));
-        }
-        let mut records = self.lock_records();
-        if records.len() >= MAX_STORED_SCHEDULES {
-            return Err(AsyncJobsError::CapacityExceeded(format!(
-                "schedule store limit ({MAX_STORED_SCHEDULES}) reached"
-            )));
-        }
-        if records.iter().any(|existing| existing.id == record.id) {
-            return Err(AsyncJobsError::AlreadyExists(format!(
-                "schedule `{}` already exists",
-                record.id
-            )));
-        }
-        records.push(record);
-        Ok(())
+        self.insert_checked(record, None)
+    }
+
+    fn insert_with_session_limit(
+        &self,
+        record: ScheduledPromptRecord,
+        max_live_for_session: usize,
+    ) -> Result<(), AsyncJobsError> {
+        self.insert_checked(record, Some(max_live_for_session))
     }
 
     fn update(&self, record: ScheduledPromptRecord) -> Result<(), AsyncJobsError> {
@@ -340,6 +537,24 @@ impl ScheduleStore for InMemoryScheduleStore {
             return Ok(false);
         }
         let mut restored = previous.clone();
+        restored.updated_at_unix_ms = now_unix_ms;
+        *slot = restored;
+        Ok(true)
+    }
+
+    fn restore_claimed_if_unchanged(
+        &self,
+        claimed: &ClaimedSchedule,
+        now_unix_ms: u64,
+    ) -> Result<bool, AsyncJobsError> {
+        let mut records = self.lock_records();
+        let Some(slot) = records.iter_mut().find(|rec| rec.id == claimed.claimed.id) else {
+            return Ok(false);
+        };
+        if *slot != claimed.claimed {
+            return Ok(false);
+        }
+        let mut restored = claimed.previous.clone();
         restored.updated_at_unix_ms = now_unix_ms;
         *slot = restored;
         Ok(true)
