@@ -2240,3 +2240,113 @@ fn output_ring_buffer_redacts_multiline_pem_bodies_ansi_padded_secrets_and_parti
         pem_widget.tail
     );
 }
+
+#[test]
+fn output_ring_buffer_preserves_pem_state_across_compaction_clipping_utf8_and_spaced_previews() {
+    let redactor = SecretRedactor::new().with_literal("my-super-secret-token-99");
+    let manager = AsyncJobManager::new(AsyncJobManagerConfig {
+        ring_buffer: RingBufferConfig {
+            max_bytes: 8_192,
+            max_lines: 64,
+            max_line_bytes: 64,
+        },
+        redactor,
+        ..AsyncJobManagerConfig::default()
+    })
+    .unwrap();
+    let session = SessionId::initial();
+
+    // 1. Mid-header compaction split: large shrinking Bearer token places `-----BEGIN RSA`
+    //    right across the `max_split` boundary without breaking PEM state detection.
+    let (mid_job, _mid_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "pem-mid-header"))
+        .unwrap();
+    let jwt = "J".repeat(260);
+    let mid_line = format!(
+        "Bearer {jwt} -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAmidheadersecret\n-----END RSA PRIVATE KEY-----\nafter-mid-visible\n"
+    );
+    manager.append_output(&mid_job.id, &mid_line).unwrap();
+    let mid_page = manager
+        .read_output_lines(&mid_job.id, 1, 10, false, None)
+        .unwrap();
+    for line in &mid_page.lines {
+        assert!(
+            !line.text.contains("midheadersecret"),
+            "leaked PEM body after mid-header compaction: {:?}",
+            mid_page.lines
+        );
+    }
+    assert_eq!(mid_page.lines.last().unwrap().text, "after-mid-visible");
+
+    // 2. Clipped long line (> max_line_bytes) ending with BEGIN/END PEM markers still updates
+    //    cross-line PEM state cleanly in both directions.
+    let (clip_job, _clip_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "pem-clipped-line"))
+        .unwrap();
+    let filler = "word ".repeat(100);
+    let clipped_stream = format!(
+        "{filler}-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAclippedbodysecret\n{filler}-----END RSA PRIVATE KEY-----\nvisible-after-clipped-end\n"
+    );
+    manager
+        .append_output(&clip_job.id, &clipped_stream)
+        .unwrap();
+    let clip_page = manager
+        .read_output_lines(&clip_job.id, 1, 10, false, None)
+        .unwrap();
+    for line in &clip_page.lines {
+        assert!(
+            !line.text.contains("clippedbodysecret"),
+            "leaked PEM body after clipped BEGIN line: {:?}",
+            clip_page.lines
+        );
+    }
+    assert_eq!(
+        clip_page.lines.last().unwrap().text,
+        "visible-after-clipped-end"
+    );
+
+    // 3. Multi-byte UTF-8 padding hitting compaction boundary never panics or mis-clips secrets.
+    let (utf8_job, _utf8_cancel) = manager
+        .register_external_job(JobSpec::new(session, JobKind::Bash, "utf8-compaction"))
+        .unwrap();
+    let utf8_line = format!(
+        "Bearer {} {} postgres://alice:utf8pass99@db.internal/app\n",
+        "A".repeat(250),
+        "中".repeat(40),
+    );
+    manager.append_output(&utf8_job.id, &utf8_line).unwrap();
+    let utf8_page = manager
+        .read_output_lines(&utf8_job.id, 1, 10, false, None)
+        .unwrap();
+    assert!(!utf8_page.lines[0].text.contains("utf8pass99"));
+
+    // 4. Short partial secrets after spaced `:`/`=`, `Authorization: Token `, or multi-byte
+    //    whitespace (`\u{00A0}`, `\u{3000}`) must be scrubbed in `job_widget_snapshot` preview.
+    let cases = [
+        (r#"{"api_key": "abc"#, "abc"),
+        ("X-Api-Key: abc", "abc"),
+        ("password: abc", "abc"),
+        ("password = abc", "abc"),
+        ("Authorization: Token abc", "abc"),
+        ("foo\u{00A0}sk-proj-ab", "sk-proj-ab"),
+        ("foo\u{3000}sk-proj-ab", "sk-proj-ab"),
+        ("foo\u{00A0}api_key=ab", "=ab"),
+        ("Bearer\u{00A0}ab", "Bearer\u{00A0}ab"),
+    ];
+    for (idx, (chunk, forbidden)) in cases.into_iter().enumerate() {
+        let (job, _cancel) = manager
+            .register_external_job(JobSpec::new(
+                session,
+                JobKind::Bash,
+                format!("partial-short-{idx}"),
+            ))
+            .unwrap();
+        manager.append_output(&job.id, chunk).unwrap();
+        let snap = manager.job_widget_snapshot(&job.id, None).unwrap();
+        assert!(
+            !snap.tail.contains(forbidden),
+            "partial preview leaked `{forbidden}` for input `{chunk:?}` -> `{}`",
+            snap.tail
+        );
+    }
+}

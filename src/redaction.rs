@@ -425,6 +425,34 @@ fn match_pem_private_key(tail: &str) -> Option<usize> {
     Some(tail.len())
 }
 
+pub(crate) fn advance_pem_state_in_tail(tail: &mut String, in_pem_private_key: &mut bool) {
+    const MAX_PEM_SCAN_TAIL_BYTES: usize = 256;
+    const KEEP_PEM_SCAN_TAIL_BYTES: usize = 128;
+
+    loop {
+        if *in_pem_private_key {
+            if let Some(end_after) = find_pem_private_key_end(tail) {
+                *in_pem_private_key = false;
+                tail.drain(..end_after);
+                continue;
+            }
+        } else if let Some((_, body_start)) = find_pem_private_key_begin(tail) {
+            *in_pem_private_key = true;
+            tail.drain(..body_start);
+            continue;
+        }
+        break;
+    }
+
+    if tail.len() > MAX_PEM_SCAN_TAIL_BYTES {
+        let drop_target = tail.len().saturating_sub(KEEP_PEM_SCAN_TAIL_BYTES);
+        let safe_drop = tail.floor_char_boundary(drop_target);
+        if safe_drop > 0 {
+            tail.drain(..safe_drop);
+        }
+    }
+}
+
 fn find_pem_private_key_begin(text: &str) -> Option<(usize, usize)> {
     let mut search_from = 0usize;
     while let Some(rel) = text.get(search_from..)?.find(PEM_BEGIN_PREFIX) {
@@ -540,93 +568,56 @@ fn scrub_unterminated_url_userinfo(text: &str) -> String {
 }
 
 fn scrub_unterminated_trailing_secret_patterns(text: &str) -> String {
-    let Some(tail_start) = text
-        .rfind(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '{' | '[' | '('))
-        .map(|idx| idx.saturating_add(1))
-        .or(Some(0))
-    else {
-        return text.to_owned();
-    };
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| ch.is_whitespace() || matches!(ch, ',' | ';' | '{' | '[' | '('))
+        .map_or(0, |(idx, ch)| idx.saturating_add(ch.len_utf8()));
     let tail = text.get(tail_start..).unwrap_or("");
+    let tail_quote_off = usize::from(tail.starts_with('"') || tail.starts_with('\''));
+    let tail_unquoted = tail.get(tail_quote_off..).unwrap_or("");
 
-    // Trailing short known token prefix (e.g. `sk-proj-ab` before remaining bytes arrive).
+    // Trailing short known token prefix (e.g. `sk-proj-ab` or `foo\u{00A0}sk-proj-ab`).
     for prefix in KNOWN_TOKEN_PREFIXES {
-        if tail.starts_with(prefix) && !tail.starts_with(REDACTED_MARKER) {
-            let mut out = String::with_capacity(tail_start.saturating_add(REDACTED_MARKER.len()));
-            out.push_str(text.get(..tail_start).unwrap_or(""));
+        if tail_unquoted.starts_with(prefix) && !tail_unquoted.starts_with(REDACTED_MARKER) {
+            let keep = tail_start.saturating_add(tail_quote_off);
+            let mut out = String::with_capacity(keep.saturating_add(REDACTED_MARKER.len()));
+            out.push_str(text.get(..keep).unwrap_or(""));
             out.push_str(REDACTED_MARKER);
             return out;
         }
     }
 
-    // Trailing short sensitive assignment (e.g. `api_key=ab` before remaining bytes arrive).
-    for (rel_idx, _) in tail.char_indices() {
-        let candidate = tail.get(rel_idx..).unwrap_or("");
-        let abs_idx = tail_start.saturating_add(rel_idx);
-        if !is_sensitive_key_boundary(text, abs_idx) {
-            continue;
-        }
-        for key in SENSITIVE_KEYS {
-            if candidate
-                .get(..key.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(key))
-            {
-                let mut cursor = key.len();
-                if candidate
-                    .get(cursor..)
-                    .is_some_and(|rest| rest.starts_with('"') || rest.starts_with('\''))
-                {
-                    cursor = cursor.saturating_add(1);
-                }
-                let sep_tail = candidate.get(cursor..).unwrap_or("");
-                let pre_ws = sep_tail
-                    .bytes()
-                    .take_while(|byte| *byte == b' ' || *byte == b'\t')
-                    .count();
-                cursor = cursor.saturating_add(pre_ws);
-                if matches!(candidate.as_bytes().get(cursor), Some(b'=' | b':')) {
-                    cursor = cursor.saturating_add(1);
-                    let post_ws = candidate
-                        .get(cursor..)
-                        .unwrap_or("")
-                        .bytes()
-                        .take_while(|byte| *byte == b' ' || *byte == b'\t')
-                        .count();
-                    cursor = cursor.saturating_add(post_ws);
-                    let val = candidate.get(cursor..).unwrap_or("");
-                    if !val.is_empty() && !val.starts_with(REDACTED_MARKER) {
-                        let quote_off = usize::from(val.starts_with('"') || val.starts_with('\''));
-                        let val_inner = val.get(quote_off..).unwrap_or("");
-                        if !val_inner.is_empty() && !val_inner.starts_with(REDACTED_MARKER) {
-                            let keep = abs_idx.saturating_add(cursor).saturating_add(quote_off);
-                            let mut out =
-                                String::with_capacity(keep.saturating_add(REDACTED_MARKER.len()));
-                            out.push_str(text.get(..keep).unwrap_or(""));
-                            out.push_str(REDACTED_MARKER);
-                            return out;
-                        }
-                    }
-                }
+    // Scan the trailing clause (since the last structural separator `, ; { [ ( \r \n`, preserving
+    // spaces and multi-byte whitespace) for an unterminated sensitive assignment or auth scheme
+    // reaching the end of `text` (e.g. `{"api_key": "abc`, `X-Api-Key: abc`, `password = abc`,
+    // `Authorization: Token abc`, `Bearer\u{00A0}ab`).
+    let clause_start = text
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| matches!(ch, ',' | ';' | '{' | '[' | '(' | '\n' | '\r'))
+        .map_or(0, |(idx, ch)| idx.saturating_add(ch.len_utf8()));
+    let clause = text.get(clause_start..).unwrap_or("");
+
+    for (rel_idx, _) in clause.char_indices() {
+        let abs_idx = clause_start.saturating_add(rel_idx);
+        let candidate = clause.get(rel_idx..).unwrap_or("");
+
+        if is_sensitive_key_boundary(text, abs_idx) {
+            if let Some(val_offset) = match_unterminated_sensitive_assignment(candidate) {
+                let keep = abs_idx.saturating_add(val_offset);
+                let mut out = String::with_capacity(keep.saturating_add(REDACTED_MARKER.len()));
+                out.push_str(text.get(..keep).unwrap_or(""));
+                out.push_str(REDACTED_MARKER);
+                return out;
             }
         }
-    }
 
-    // Trailing short `Bearer <short>` / `Basic <short>` at end of line.
-    let trimmed_before = text
-        .get(..tail_start)
-        .unwrap_or("")
-        .trim_end_matches([' ', '\t']);
-    for scheme in ["Bearer", "Basic"] {
-        if let Some(prefix_start) = trimmed_before.len().checked_sub(scheme.len()) {
-            let maybe_scheme = trimmed_before.get(prefix_start..).unwrap_or("");
-            if maybe_scheme.eq_ignore_ascii_case(scheme)
-                && is_token_boundary(trimmed_before, prefix_start)
-                && !tail.is_empty()
-                && !tail.starts_with(REDACTED_MARKER)
-            {
-                let mut out =
-                    String::with_capacity(tail_start.saturating_add(REDACTED_MARKER.len()));
-                out.push_str(text.get(..tail_start).unwrap_or(""));
+        if is_token_boundary(text, abs_idx) {
+            if let Some(val_offset) = match_unterminated_auth_scheme(candidate) {
+                let keep = abs_idx.saturating_add(val_offset);
+                let mut out = String::with_capacity(keep.saturating_add(REDACTED_MARKER.len()));
+                out.push_str(text.get(..keep).unwrap_or(""));
                 out.push_str(REDACTED_MARKER);
                 return out;
             }
@@ -634,6 +625,111 @@ fn scrub_unterminated_trailing_secret_patterns(text: &str) -> String {
     }
 
     text.to_owned()
+}
+
+fn take_inline_ws_len(text: &str) -> usize {
+    text.char_indices()
+        .find(|&(_, ch)| !ch.is_whitespace() || ch == '\n' || ch == '\r')
+        .map_or(text.len(), |(idx, _)| idx)
+}
+
+fn match_unterminated_value_at_end(val: &str) -> Option<usize> {
+    if val.is_empty() || val.starts_with(REDACTED_MARKER) {
+        return None;
+    }
+    if let Some(quote) = val.chars().next().filter(|ch| *ch == '"' || *ch == '\'') {
+        let inner = val.get(1..)?;
+        if inner.is_empty() || inner.starts_with(REDACTED_MARKER) || inner.contains(quote) {
+            return None;
+        }
+        return Some(1);
+    }
+    if val.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(0)
+}
+
+fn match_unterminated_sensitive_assignment(candidate: &str) -> Option<usize> {
+    const AUTH_SCHEMES: &[&str] = &[
+        "Bearer",
+        "Basic",
+        "Token",
+        "Digest",
+        "ApiKey",
+        "OAuth",
+        "Bot",
+        "SSWS",
+        "Hawk",
+        "AWS4-HMAC-SHA256",
+    ];
+
+    for key in SENSITIVE_KEYS {
+        if !candidate
+            .get(..key.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(key))
+        {
+            continue;
+        }
+        let mut cursor = key.len();
+        if candidate
+            .get(cursor..)
+            .is_some_and(|rest| rest.starts_with('"') || rest.starts_with('\''))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        cursor = cursor.saturating_add(take_inline_ws_len(candidate.get(cursor..)?));
+        if !matches!(candidate.as_bytes().get(cursor), Some(b'=' | b':')) {
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+        cursor = cursor.saturating_add(take_inline_ws_len(candidate.get(cursor..)?));
+
+        let val_tail = candidate.get(cursor..)?;
+        if val_tail.starts_with(REDACTED_MARKER) {
+            return None;
+        }
+        for scheme in AUTH_SCHEMES {
+            if val_tail
+                .get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+            {
+                let after = val_tail.get(scheme.len()..).unwrap_or("");
+                let ws_len = take_inline_ws_len(after);
+                if ws_len > 0 {
+                    cursor = cursor.saturating_add(scheme.len()).saturating_add(ws_len);
+                    break;
+                }
+            }
+        }
+        let final_tail = candidate.get(cursor..)?;
+        if let Some(quote_off) = match_unterminated_value_at_end(final_tail) {
+            return Some(cursor.saturating_add(quote_off));
+        }
+    }
+    None
+}
+
+fn match_unterminated_auth_scheme(candidate: &str) -> Option<usize> {
+    for scheme in ["Bearer", "Basic"] {
+        if !candidate
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        {
+            continue;
+        }
+        let after = candidate.get(scheme.len()..)?;
+        let ws_len = take_inline_ws_len(after);
+        if ws_len == 0 {
+            continue;
+        }
+        let val_start = scheme.len().saturating_add(ws_len);
+        let val_tail = candidate.get(val_start..)?;
+        if let Some(quote_off) = match_unterminated_value_at_end(val_tail) {
+            return Some(val_start.saturating_add(quote_off));
+        }
+    }
+    None
 }
 
 fn match_auth_scheme(tail: &str, at_boundary: bool) -> Option<(usize, usize)> {

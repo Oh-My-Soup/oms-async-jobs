@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::AsyncJobsError,
     ids::{JobGeneration, JobId},
-    redaction::{SecretRedactor, truncate_utf8_bytes},
+    redaction::{SecretRedactor, advance_pem_state_in_tail, truncate_utf8_bytes},
 };
 
 /// Default retained byte budget per job output ring buffer (256 KiB).
@@ -150,6 +150,7 @@ enum AnsiFilterState {
 struct PartialLineState {
     redacted_prefix: String,
     raw_tail: String,
+    pem_scan_tail: String,
     clipped: bool,
     ansi_state: AnsiFilterState,
     pending_cr: bool,
@@ -164,8 +165,22 @@ impl PartialLineState {
     fn reset_for_cr(&mut self) {
         self.redacted_prefix.clear();
         self.raw_tail.clear();
+        self.pem_scan_tail.clear();
         self.clipped = false;
         self.ansi_state = AnsiFilterState::Normal;
+    }
+
+    fn scan_discarded_pem_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.push_discarded_pem_char(ch);
+        }
+    }
+
+    fn push_discarded_pem_char(&mut self, ch: char) {
+        self.pem_scan_tail.push(ch);
+        if ch == '-' || self.pem_scan_tail.len() > 256 {
+            advance_pem_state_in_tail(&mut self.pem_scan_tail, &mut self.in_pem_private_key);
+        }
     }
 }
 
@@ -459,6 +474,7 @@ impl BoundedOutputRingBuffer {
             return;
         };
         if self.partial.clipped {
+            self.partial.push_discarded_pem_char(safe_ch);
             return;
         }
         self.partial.raw_tail.push(safe_ch);
@@ -484,31 +500,39 @@ impl BoundedOutputRingBuffer {
                 let keep_budget = self.config.max_line_bytes.saturating_add(1);
                 let (bounded, _) = truncate_utf8_bytes(&self.partial.redacted_prefix, keep_budget);
                 self.partial.redacted_prefix = bounded;
-                self.partial.raw_tail.clear();
+                let dropped_tail = std::mem::take(&mut self.partial.raw_tail);
+                self.partial.scan_discarded_pem_text(&dropped_tail);
                 self.partial.clipped = true;
             }
             return;
         }
 
-        // Single giant token exceeding `partial_cap`: redact fail-closed and lock clipped prefix.
-        let mut pem_check = self.partial.in_pem_private_key;
-        let _ = redactor.redact_streaming_line(&self.partial.raw_tail, &mut pem_check);
+        // Single giant token exceeding `partial_cap`: redact fail-closed and lock clipped prefix,
+        // while scanning the dropped tail to advance `in_pem_private_key` and retain only the
+        // unmatched trailing bytes in `pem_scan_tail`.
         let redacted = redactor
             .redact_partial_preview(&self.partial.raw_tail, self.partial.in_pem_private_key);
-        self.partial.in_pem_private_key = pem_check;
         self.partial
             .redacted_prefix
             .push_str(&format_line_whitespace(&redacted));
         let keep_budget = self.config.max_line_bytes.saturating_add(1);
         let (bounded, _) = truncate_utf8_bytes(&self.partial.redacted_prefix, keep_budget);
         self.partial.redacted_prefix = bounded;
-        self.partial.raw_tail.clear();
+        let dropped_tail = std::mem::take(&mut self.partial.raw_tail);
+        self.partial.scan_discarded_pem_text(&dropped_tail);
         self.partial.clipped = true;
     }
 
     fn commit_partial_line(&mut self, now_unix_ms: u64, redactor: &SecretRedactor) {
         let mut combined = std::mem::take(&mut self.partial.redacted_prefix);
         let raw_tail = std::mem::take(&mut self.partial.raw_tail);
+        if !self.partial.pem_scan_tail.is_empty() {
+            advance_pem_state_in_tail(
+                &mut self.partial.pem_scan_tail,
+                &mut self.partial.in_pem_private_key,
+            );
+            self.partial.pem_scan_tail.clear();
+        }
         let was_partial_clipped = std::mem::replace(&mut self.partial.clipped, false);
         self.partial.ansi_state = AnsiFilterState::Normal;
         self.partial.pending_cr = false;
@@ -554,10 +578,11 @@ fn find_safe_compaction_split(
     max_split: usize,
     redactor: &SecretRedactor,
 ) -> Option<usize> {
-    if max_split == 0 {
+    let safe_max = sanitized.floor_char_boundary(max_split);
+    if safe_max == 0 {
         return None;
     }
-    let search_slice = sanitized.get(..max_split)?;
+    let search_slice = sanitized.get(..safe_max)?;
     for (idx, ch) in search_slice.char_indices().rev() {
         if idx == 0 || (ch != ' ' && ch != '\t') {
             continue;
@@ -565,6 +590,9 @@ fn find_safe_compaction_split(
         let prefix = sanitized.get(..idx).unwrap_or("");
         let trimmed = prefix.trim_end_matches([' ', '\t']);
         if trimmed.is_empty() || trimmed.ends_with([':', '=']) {
+            continue;
+        }
+        if has_unclosed_pem_marker(trimmed) {
             continue;
         }
         let last_word = trimmed.rsplit([' ', '\t']).next().unwrap_or("");
@@ -582,6 +610,21 @@ fn find_safe_compaction_split(
         return Some(idx);
     }
     None
+}
+
+fn has_unclosed_pem_marker(prefix: &str) -> bool {
+    if prefix.ends_with("-----BEGIN") || prefix.ends_with("-----END") {
+        return true;
+    }
+    for marker in ["-----BEGIN ", "-----END "] {
+        if let Some(pos) = prefix.rfind(marker) {
+            let after = prefix.get(pos.saturating_add(marker.len())..).unwrap_or("");
+            if !after.contains("-----") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Per-reader incremental output tail cursor tracker (`CS-37`).
